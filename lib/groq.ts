@@ -40,7 +40,8 @@ export type LlmError = Error & {
 const DEFAULT_BASE  = 'https://generativelanguage.googleapis.com/v1beta/openai'
 const DEFAULT_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
 // 既定モデルが応答しない/失敗したときに 1 度だけ切り替える軽量モデル (既定経路のみ)。
-const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash'
+// gemini-2.5-flash は新規ユーザー向けに提供終了 (404) のため gemini-3.5-flash-lite を使う。
+const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite'
 // 既定経路は思考トークンも max_tokens を消費するため、BYOK より大きく取る。
 const BYOK_MAX_TOKENS    = 700
 const DEFAULT_MAX_TOKENS = 2048
@@ -152,9 +153,17 @@ async function requestOnce(
       handleLine(buf.trim())
     }
 
-    return { text: text.trim(), promptTokens, compTokens, rateLimit }
+    text = text.trim()
+    // 本文が空 (思考トークンで max_tokens を使い切った等) なら失敗扱いにし、次のモデルへ回す。
+    if (!text) {
+      const err = new Error('LLM returned an empty response') as LlmError
+      err.timeout = false   // 通信断ではない (catch で 504 に包み直さない・リトライしない)
+      throw err
+    }
+    return { text, promptTokens, compTokens, rateLimit }
   } catch (e) {
-    if ((e as LlmError).status != null && !ac.signal.aborted) throw e   // HTTP エラーはそのまま
+    // HTTP エラー・空応答など、すでに LlmError として分類済みのものはそのまま投げる。
+    if (!ac.signal.aborted && ((e as LlmError).status != null || (e as LlmError).timeout === false)) throw e
     // 全体/無通信タイムアウトや通信断は 504 相当として扱う。
     const reason = ac.signal.aborted ? 'timed out' : `failed: ${e instanceof Error ? e.message : String(e)}`
     const err = new Error(`LLM request ${reason}`) as LlmError
@@ -175,7 +184,7 @@ export async function chat(messages: LlmMessage[], cfg: LlmConfig = {}): Promise
 
   if (!apiKey) throw new Error('LLM API key missing (set GEMINI_API_KEY or supply a BYOK key)')
 
-  const bodyFor = (m: string) => ({
+  const bodyFor = (m: string, isFallback: boolean) => ({
     model: m,
     messages,
     // Low temperature for consistency: the same week's data should yield
@@ -183,8 +192,8 @@ export async function chat(messages: LlmMessage[], cfg: LlmConfig = {}): Promise
     temperature: 0.2,
     max_tokens:  isByok ? BYOK_MAX_TOKENS : DEFAULT_MAX_TOKENS,
     // Gemini 3 は思考を完全に無効化できず、'minimal' はエラーになるため 'low' を指定する。
-    // BYOK 先が未知の API の場合は送らない。
-    ...(isByok ? {} : { reasoning_effort: 'low' }),
+    // BYOK 先が未知の API・フォールバックモデル (対応パラメータ不明) の場合は送らない。
+    ...(isByok || isFallback ? {} : { reasoning_effort: 'low' }),
   })
 
   // 既定経路のみ、既定モデルが失敗したら軽量モデルへ切り替える (BYOK/モデル明示時は対象外)。
@@ -192,12 +201,12 @@ export async function chat(messages: LlmMessage[], cfg: LlmConfig = {}): Promise
 
   const start = Date.now()
   const deadline = start + TOTAL_BUDGET_MS
-  let lastErr: LlmError | null = null
+  let firstErr: LlmError | null = null   // 全モデル失敗時は主モデルの原因を返す (フォールバックの404等で隠さない)
 
   for (let i = 0; i < models.length; i++) {
     // フォールバックが控えている間は、既定モデルが全時間を使い切らないようにする。
     const phaseDeadline = i < models.length - 1 ? Math.min(deadline, start + PRIMARY_BUDGET_MS) : deadline
-    const body = bodyFor(models[i])
+    const body = bodyFor(models[i], i > 0)
 
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const remaining = phaseDeadline - Date.now()
@@ -205,17 +214,20 @@ export async function chat(messages: LlmMessage[], cfg: LlmConfig = {}): Promise
       try {
         return await requestOnce(baseUrl, apiKey, body, Math.min(ATTEMPT_TIMEOUT_MS, Math.max(remaining, 1000)))
       } catch (e) {
-        lastErr = e as LlmError
-        console.error(`[llm] model=${models[i]} attempt=${attempt + 1} failed:`, lastErr.message.slice(0, 300))
-        if (!retryable(lastErr)) break
+        const err = e as LlmError
+        firstErr ??= err
+        console.error(`[llm] model=${models[i]} attempt=${attempt + 1} failed:`, err.message.slice(0, 300))
+        if (!retryable(err)) {
+          // 認証エラーはモデルを変えても直らないので、フォールバックせず即返す。
+          if (err.status === 401 || err.status === 403) throw firstErr
+          break
+        }
         if (attempt < MAX_ATTEMPTS - 1) {
-          await sleep(Math.min(retryDelay(lastErr, attempt), Math.max(0, phaseDeadline - Date.now() - MIN_ATTEMPT_MS)))
+          await sleep(Math.min(retryDelay(err, attempt), Math.max(0, phaseDeadline - Date.now() - MIN_ATTEMPT_MS)))
         }
       }
     }
-    // 認証エラーはモデルを変えても直らないので、フォールバックせず即返す。
-    if (lastErr && (lastErr.status === 401 || lastErr.status === 403)) break
   }
 
-  throw lastErr ?? new Error('LLM request failed')
+  throw firstErr ?? new Error('LLM request failed')
 }
