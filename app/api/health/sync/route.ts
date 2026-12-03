@@ -12,9 +12,10 @@ export const maxDuration = 60
 // Streams sync progress as Server-Sent Events so the UI can show a real,
 // step-based progress bar instead of an indeterminate spinner.
 //
-// Steps (each advances the bar): Google activity → body composition →
-// FatSecret intake → DB save → done. Providers are independent: a failure in
-// one is reported but doesn't abort the others.
+// Steps (each advances the bar): Google activity / body composition / FatSecret
+// intake (fetched in parallel, each advancing the bar as it completes) → DB save
+// → done. Providers are independent: a failure in one is reported but doesn't
+// abort the others.
 
 export async function POST(req: NextRequest) {
   const auth = await userGuard(req)
@@ -44,43 +45,62 @@ export async function POST(req: NextRequest) {
         send({ type: 'progress', step, total: STEPS, pct: Math.round((step / STEPS) * 100), label })
 
       const errors: string[] = []
-      let accessToken: string | null = null
 
-      // Step 1: Google activity
-      progress(0, 'Google Health に接続中…')
+      // 起動時同期の短縮: Google(活動・体重体脂肪) と FatSecret は互いに独立なので並列に取得する
+      // (体重体脂肪は Google のトークン取得後であれば活動と同時に取れる)。各段の所要時間は
+      // [sync] ログに出す (どこが遅いか本番ログで確認できるように)。
+      const t0  = Date.now()
+      const lap = (name: string) => console.log(`[sync] days=${days} ${name} ${Date.now() - t0}ms`)
+      let finished = 0
+      const done = (label: string, n = 1) => { finished += n; progress(finished, label) }
+
+      progress(0, 'Google Health・FatSecret に接続中…')
       let activityData: Awaited<ReturnType<typeof fetchActivityData>> = []
       let bodyData: Awaited<ReturnType<typeof fetchBodyData>> = []
-      try {
-        accessToken = await getGoogleAccessToken(uid)
-        progress(1, '活動データ(消費・歩数・心拍・睡眠)を取得中…')
-        activityData = await fetchActivityData(accessToken, startMs, endMs, errors)
-        // No failures but no days either: show Google's raw reply so "connected,
-        // nothing synced" can be told apart from a parsing/window problem.
-        if (activityData.length === 0 && errors.length === 0) {
-          errors.push(`google: 直近${days}日の活動データが0件でした (${await probeStepsRollup(accessToken, startMs, endMs)})`)
-        }
-      } catch (e) {
-        errors.push(`google: ${e instanceof Error ? e.message : String(e)}`)
-      }
+      let intakeData: Awaited<ReturnType<typeof fetchIntakeData>> = []
 
-      // Step 2: Google body composition (only if Google auth succeeded)
-      progress(2, '体重・体脂肪を取得中…')
-      if (accessToken) {
+      const activityTask = async (accessToken: string) => {
+        try {
+          activityData = await fetchActivityData(accessToken, startMs, endMs, errors)
+          // No failures but no days either: show Google's raw reply so "connected,
+          // nothing synced" can be told apart from a parsing/window problem.
+          if (activityData.length === 0 && errors.length === 0) {
+            errors.push(`google: 直近${days}日の活動データが0件でした (${await probeStepsRollup(accessToken, startMs, endMs)})`)
+          }
+        } catch (e) {
+          errors.push(`google: ${e instanceof Error ? e.message : String(e)}`)
+        }
+        lap('activity'); done('活動データ(消費・歩数・心拍・睡眠)を取得しました')
+      }
+      const bodyTask = async (accessToken: string) => {
         try {
           bodyData = await fetchBodyData(accessToken, startMs, endMs, errors)
         } catch (e) {
           errors.push(`google-body: ${e instanceof Error ? e.message : String(e)}`)
         }
+        lap('body'); done('体重・体脂肪を取得しました')
       }
-
-      // Step 3: FatSecret intake
-      progress(3, '食事(摂取カロリー・PFC)を取得中…')
-      let intakeData: Awaited<ReturnType<typeof fetchIntakeData>> = []
-      try {
-        intakeData = await fetchIntakeData(uid, startMs, endMs)
-      } catch (e) {
-        errors.push(`intake: ${e instanceof Error ? e.message : String(e)}`)
+      const googleTask = async () => {
+        let accessToken: string
+        try {
+          accessToken = await getGoogleAccessToken(uid)
+        } catch (e) {
+          errors.push(`google: ${e instanceof Error ? e.message : String(e)}`)
+          lap('google-token(failed)'); done('Google Health は未接続のためスキップ', 2)
+          return
+        }
+        lap('google-token')
+        await Promise.all([activityTask(accessToken), bodyTask(accessToken)])
       }
+      const intakeTask = async () => {
+        try {
+          intakeData = await fetchIntakeData(uid, startMs, endMs)
+        } catch (e) {
+          errors.push(`intake: ${e instanceof Error ? e.message : String(e)}`)
+        }
+        lap('intake'); done('食事(摂取カロリー・PFC)を取得しました')
+      }
+      await Promise.all([googleTask(), intakeTask()])
 
       // Step 4: save to DB. Merge all three sources by date into one row each, then
       // upsert the days in parallel — Neon is in Singapore, so serial round-trips
@@ -122,6 +142,7 @@ export async function POST(req: NextRequest) {
         errors.push(`save: ${e instanceof Error ? e.message : String(e)}`)
       }
 
+      lap('save')
       // Step 5: done
       send({
         type:   'done',
