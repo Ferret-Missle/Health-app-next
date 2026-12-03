@@ -3,9 +3,14 @@
 // OpenAI-compatible /chat/completions endpoint.
 // Groq の llama-3.3-70b-versatile は 2026-08-16 に廃止されたため既定を変更した。
 
+/** マルチモーダル (画像入力) 用のコンテンツ片。OpenAI 互換の content 配列形式。 */
+export type LlmContentPart =
+  | { type: 'text';      text: string }
+  | { type: 'image_url'; image_url: { url: string } }   // data:image/jpeg;base64,... も可
+
 export interface LlmMessage {
   role:    'system' | 'user' | 'assistant'
-  content: string
+  content: string | LlmContentPart[]
 }
 
 /** Rate-limit signals parsed from Groq's x-ratelimit-* response headers. */
