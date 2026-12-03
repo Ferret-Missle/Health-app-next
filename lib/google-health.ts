@@ -16,10 +16,11 @@ const MAX_ROLLUP_DAYS = 14
 const DAY_MS = 86400000
 
 // Google Health occasionally returns transient 5xx (e.g. 503 UNAVAILABLE, 500
-// INTERNAL) or 429. Retry those with exponential backoff (1s, 2s, 4s); 4xx errors
+// INTERNAL) or 429. Retry those with exponential backoff (1s, 2s); 4xx errors
 // (auth, scope, bad request) are not retried since they won't change on retry.
+// 起動時同期を待たせすぎないよう、リトライは 2 回 (最大 3 秒待ち) に抑える。
 const RETRY_STATUSES = new Set([429, 500, 502, 503, 504])
-const MAX_RETRIES = 3
+const MAX_RETRIES = 2
 const RETRY_BASE_MS = 1000
 
 async function fetchWithRetry(input: string | URL, init: RequestInit): Promise<Response> {
@@ -158,13 +159,25 @@ async function fetchSleepMinutesByDate(
 ): Promise<Map<string, number>> {
   const byDate = new Map<string, number>()
   let pageToken: string | undefined
+  let pages = 0
+  let stoppedEarly = false
   do {
+    pages++
     const url = new URL(`${HEALTH_API}/users/me/dataTypes/sleep/dataPoints`)
     url.searchParams.set('pageSize', '100')
     if (pageToken) url.searchParams.set('pageToken', pageToken)
     const res = await fetchWithRetry(url, { headers: { Authorization: `Bearer ${accessToken}` } })
     if (!res.ok) throw new Error(`Health[sleep] ${res.status}: ${await res.text()}`)
     const data = await res.json() as SleepListResponse
+
+    // 全履歴を読まないための早期打ち切り: セッションが「新しい順」に返っていると確認できた
+    // ページ (同ページ内の終了時刻が単調減少) で、全件が期間より前なら以降は不要。
+    // 順序を確認できない (昇順・1 件のみ等) ときは従来どおり最後まで読む (取りこぼし防止)。
+    const ends = (data.dataPoints ?? [])
+      .map(dp => dp.sleep?.interval?.endTime ? new Date(dp.sleep.interval.endTime).getTime() : NaN)
+      .filter(n => !Number.isNaN(n))
+    const descending = ends.length >= 2 && ends.every((v, i) => i === 0 || v <= ends[i - 1])
+    const allBeforeWindow = ends.length > 0 && Math.max(...ends) < startMs
 
     for (const dp of data.dataPoints ?? []) {
       const stages = dp.sleep?.stages ?? []
@@ -188,7 +201,9 @@ async function fetchSleepMinutesByDate(
       byDate.set(date, (byDate.get(date) ?? 0) + asleepMs / 60000)
     }
     pageToken = data.nextPageToken
+    if (pageToken && descending && allBeforeWindow) { stoppedEarly = true; break }
   } while (pageToken)
+  console.log(`[sync] sleep pages=${pages} stoppedEarly=${stoppedEarly}`)
   return byDate
 }
 

@@ -7,7 +7,7 @@ import { L, D } from '@/lib/colors'
 import type { C } from '@/lib/colors'
 import { daysUntil } from '@/lib/data'
 import { estimateWeightTrend, estimateAdaptiveTdee, computeDailyTarget, evaluateOnTrack, TDEE_WINDOW_DAYS } from '@/lib/forecast'
-import { useHealthData, LAUNCH_SYNC_DAYS, RECENT_SYNC_DAYS, FULL_SYNC_DAYS } from '@/lib/useHealthData'
+import { useHealthData, LAUNCH_SYNC_DAYS, RECENT_SYNC_DAYS, FULL_SYNC_DAYS, LAUNCH_SYNC_MIN_INTERVAL_MS } from '@/lib/useHealthData'
 import { useLinkStatus } from '@/lib/useLinkStatus'
 import { loadUiPrefs, saveUiPrefs } from '@/lib/uiPrefs'
 import { useAuth } from '@/lib/useAuth'
@@ -51,7 +51,7 @@ function AppInner() {
     advisorPersona: null, advisorPersonaCustom: null,
   })
 
-  const { data: DATA, syncing, progress, lastSynced, error: syncError, sync } = useHealthData()
+  const { data: DATA, loading: dataLoading, syncing, progress, lastSynced, error: syncError, sync } = useHealthData()
   const { user, logout } = useAuth()
   const link = useLinkStatus()
   const [settingsLoaded, setSettingsLoaded] = useState(false)
@@ -84,19 +84,22 @@ function AppInner() {
   }, [])
 
   // Auto-sync once link status is known: a full-period sync right after linking,
-  // otherwise a recent (7-day) sync on launch. Skipped entirely when no provider
-  // is linked (nothing to pull).
+  // otherwise a short (LAUNCH_SYNC_DAYS) sync on launch. Skipped entirely when no
+  // provider is linked (nothing to pull), and when the last sync (persisted in the
+  // DB, so known once the initial data load finishes) is still fresh — the manual
+  // sync button is always available.
   const autoSyncRan = useRef(false)
   useEffect(() => {
-    if (link.loading || autoSyncRan.current) return
+    if (link.loading || dataLoading || autoSyncRan.current) return
     if (justLinkedRef.current) {
       autoSyncRan.current = true
       void sync(FULL_SYNC_DAYS)
     } else if (link.google || link.fatsecret) {
       autoSyncRan.current = true
-      void sync(LAUNCH_SYNC_DAYS)
+      const fresh = lastSynced != null && Date.now() - lastSynced.getTime() < LAUNCH_SYNC_MIN_INTERVAL_MS
+      if (!fresh) void sync(LAUNCH_SYNC_DAYS)
     }
-  }, [link.loading, link.google, link.fatsecret, sync])
+  }, [link.loading, dataLoading, link.google, link.fatsecret, lastSynced, sync])
 
   const set: Updater = (patch) => setS(prev => ({ ...prev, ...patch }))
 

@@ -9,6 +9,8 @@ import { authFetch } from './authFetch'
 export const LAUNCH_SYNC_DAYS = 3
 export const RECENT_SYNC_DAYS = 7
 export const FULL_SYNC_DAYS = 365
+// 起動時の自動同期は、前回同期からこの時間が経っていなければ省略する (手動同期は常に実行)。
+export const LAUNCH_SYNC_MIN_INTERVAL_MS = 10 * 60 * 1000
 
 export interface SyncProgress {
   pct:   number   // 0–100
