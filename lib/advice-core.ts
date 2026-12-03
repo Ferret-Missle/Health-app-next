@@ -75,15 +75,18 @@ export async function generateAdvice(args: GenerateArgs): Promise<GenerateResult
       promptTokens: result.promptTokens, compTokens: result.compTokens,
     }
   } catch (e) {
-    const err = e as Error & { status?: number; rateLimit?: import('./groq').RateLimit }
+    const err = e as import('./groq').LlmError
     if (err.rateLimit) cacheRpd(userId, err.rateLimit)
     console.error('[advice] LLM request failed:', err.message)
     return {
       ok: false,
       reason: err.status === 429 ? 'rate_limited' : 'llm_error',
-      message: err.status && err.status >= 500
-        ? 'AIサービスが混み合っています。しばらく待ってからもう一度お試しください。'
-        : err.message,
+      // 応答が来なかった場合 (タイムアウト) と、AI側が 5xx を返した場合 (過負荷) を区別して案内する。
+      message: err.timeout
+        ? 'AIサービスからの応答がありませんでした (時間切れ)。しばらく待ってからもう一度お試しください。'
+        : err.status && err.status >= 500
+          ? 'AIサービスが混み合っています。しばらく待ってからもう一度お試しください。'
+          : err.message,
     }
   }
 }
