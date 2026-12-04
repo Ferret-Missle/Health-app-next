@@ -48,6 +48,13 @@ function todayJst(): string {
   return new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
 }
 
+/** 登録内容の「分量」表示。グラム serving なら推定グラム、それ以外は "1 cup × 1.5" のように出す。 */
+function amountLabel(pv: { servingLabel: string; units: number; exact: boolean }, grams: string): string {
+  const g = Number(grams)
+  if (pv.exact && g > 0 && /^\s*[\d.]*\s*g\s*$/i.test(pv.servingLabel)) return `${g} g`
+  return `${pv.servingLabel} × ${pv.units}`
+}
+
 function guessMeal(): Meal {
   const h = Number(new Date().toLocaleString('en-US', { hour: 'numeric', hour12: false, timeZone: 'Asia/Tokyo' }))
   return h < 10 ? 'breakfast' : h < 15 ? 'lunch' : h < 21 ? 'dinner' : 'other'
@@ -168,10 +175,11 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
     background: disabled ? c.surfHighest : primary ? c.primary : c.surfHighest,
     color: disabled ? c.onSurfVar : primary ? c.onPrimary : c.onSurf,
     cursor: disabled ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
+    whiteSpace: 'nowrap', flexShrink: 0,
   })
   const input: React.CSSProperties = {
     border: `1px solid ${c.outlineVar}`, borderRadius: 10, background: c.surface, color: c.onSurf,
-    fontSize: 13, fontFamily: 'inherit', padding: '8px 10px', minWidth: 0,
+    fontSize: 13, fontFamily: 'inherit', padding: '8px 10px', minWidth: 0, boxSizing: 'border-box',
   }
 
   return (
@@ -229,65 +237,95 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
             </div>
           </div>
 
-          {rows.map(r => (
-            <div key={r.key} style={{ background: c.surface, borderRadius: 16, padding: 12, display: 'flex', flexDirection: 'column', gap: 8, opacity: r.include ? 1 : .55 }}>
+          {rows.map(r => {
+            const sel = r.candidates.find(cd => cd.foodId === r.foodId)
+            const nudge = (d: number) => {
+              const g = String(Math.max(0, (Number(r.grams) || 0) + d))
+              patch(r.key, { grams: g })
+              void refreshPreview(r.key, r.foodId, g)
+            }
+            const stepBtn: React.CSSProperties = {
+              border: 'none', borderRadius: 999, width: 34, height: 34, fontSize: 18, lineHeight: '34px', padding: 0,
+              fontFamily: 'inherit', cursor: 'pointer', background: c.surfHighest, color: c.onSurf, flexShrink: 0,
+            }
+            return (
+            <div key={r.key} style={{ background: c.surface, borderRadius: 16, padding: 12, display: 'flex', flexDirection: 'column', gap: 10, opacity: r.include ? 1 : .55, minWidth: 0 }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <input type="checkbox" checked={r.include} disabled={!r.foodId}
                   onChange={e => patch(r.key, { include: e.target.checked })} />
                 <input style={{ ...input, flex: 1 }} value={r.name} onChange={e => patch(r.key, { name: e.target.value })} aria-label="名前" />
               </label>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <input style={{ ...input, width: 70 }} inputMode="numeric" value={r.grams}
+
+              {/* 分量: AI の推定グラム数が初期値。±10g で微調整できる */}
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button type="button" style={stepBtn} aria-label="10g 減らす" onClick={() => nudge(-10)}>−</button>
+                <input style={{ ...input, width: 72, textAlign: 'right' }} inputMode="numeric" placeholder="分量" value={r.grams}
                   onChange={e => patch(r.key, { grams: e.target.value.replace(/[^\d]/g, '') })}
-                  onBlur={() => void refreshPreview(r.key, r.foodId, r.grams)} aria-label="グラム数" />
+                  onBlur={() => void refreshPreview(r.key, r.foodId, r.grams)} aria-label="分量(グラム)" />
                 <span style={{ fontSize: 12, color: c.onSurfVar }}>g</span>
-                {r.kcal != null && <span style={{ fontSize: 11.5, color: c.onSurfVar }}>AI推定 約{r.kcal}kcal</span>}
+                <button type="button" style={stepBtn} aria-label="10g 増やす" onClick={() => nudge(10)}>＋</button>
+                {r.kcal != null && <span style={{ fontSize: 11.5, color: c.onSurfVar, marginLeft: 4 }}>AI推定 約{r.kcal}kcal</span>}
               </div>
+
               <div style={{ display: 'flex', gap: 6 }}>
                 <input style={{ ...input, flex: 1 }} value={r.query} onChange={e => patch(r.key, { query: e.target.value })} aria-label="検索語" />
                 <button type="button" style={{ ...btn(false, r.searching), height: 34, padding: '0 12px', fontSize: 12 }}
                   disabled={r.searching} onClick={() => void research(r)}>{r.searching ? '検索中…' : '再検索'}</button>
               </div>
+
               {r.candidates.length > 0 ? (
-                <select style={input} value={r.foodId}
-                  onChange={e => { patch(r.key, { foodId: e.target.value, preview: null }); void refreshPreview(r.key, e.target.value, r.grams) }}>
-                  {r.candidates.map(cd => (
-                    <option key={cd.foodId} value={cd.foodId}>
-                      {cd.name}{cd.brand ? ` (${cd.brand})` : ''}{cd.estKcal != null ? ` ≈${cd.estKcal}kcal` : ''} — {cd.description}
-                    </option>
-                  ))}
-                </select>
+                <>
+                  <select style={{ ...input, width: '100%', textOverflow: 'ellipsis' }} value={r.foodId} aria-label="食品候補"
+                    onChange={e => { patch(r.key, { foodId: e.target.value, preview: null }); void refreshPreview(r.key, e.target.value, r.grams) }}>
+                    {r.candidates.map(cd => (
+                      <option key={cd.foodId} value={cd.foodId}>
+                        {cd.name}{cd.brand ? ` (${cd.brand})` : ''}{cd.estKcal != null ? ` ≈${cd.estKcal}kcal` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  {/* 選択中の候補の栄養表記は折り返して全文表示 (select 内では切れるため) */}
+                  {sel?.description && (
+                    <div style={{ fontSize: 11, lineHeight: '16px', color: c.onSurfVar, overflowWrap: 'anywhere' }}>{sel.description}</div>
+                  )}
+                </>
               ) : (
                 <div style={{ fontSize: 12, color: c.offTrack }}>{r.error ?? '候補が見つかりません。検索語を英語で直して再検索してください。'}</div>
               )}
+
               {r.foodId && (() => {
                 const pv = r.preview
                 const dev = pv && r.kcal ? pv.kcal / r.kcal : null     // AI推定との比
                 const warn = dev != null && (dev < 0.65 || dev > 1.5)
                 return (
-                  <div style={{ fontSize: 12, lineHeight: '18px', color: warn || (pv && !pv.exact) ? c.offTrack : c.onSurfVar }}>
-                    {r.previewing || !pv ? '登録内容を計算中…' : (
+                  <div style={{ fontSize: 12.5, lineHeight: '18px', color: warn || (pv && !pv.exact) ? c.offTrack : c.onSurf }}>
+                    {r.previewing || !pv ? <span style={{ color: c.onSurfVar }}>登録内容を計算中…</span> : (
                       <>
-                        登録: <b>約{pv.kcal}kcal</b>（{pv.servingLabel} × {pv.units}）
-                        {warn && r.kcal != null && <div>AIの推定（約{r.kcal}kcal）と差があります。別の候補を選ぶか、グラム数を直してください。</div>}
-                        {!pv.exact && <div>この食品はグラムに換算できないため、1食分で登録されます（量は反映されません）。</div>}
+                        登録: <b>約{pv.kcal}kcal</b>（{amountLabel(pv, r.grams)}）
+                        {warn && r.kcal != null && <div style={{ fontSize: 11.5 }}>AIの推定（約{r.kcal}kcal）と差があります。別の候補を選ぶか、分量を直してください。</div>}
+                        {!pv.exact && <div style={{ fontSize: 11.5 }}>この食品はグラムに換算できないため、1食分で登録されます（量は反映されません）。</div>}
                       </>
                     )}
                   </div>
                 )
               })()}
             </div>
-          ))}
+            )
+          })}
 
           {error && <div style={{ fontSize: 12.5, color: c.offTrack }}>{error}</div>}
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" style={{ ...btn(false), flex: 0 }} onClick={reset} disabled={phase === 'registering'}>やめる</button>
-            <button type="button" style={{ ...btn(true, phase === 'registering' || !rows.some(r => r.include && r.foodId)), flex: 1 }}
-              disabled={phase === 'registering' || !rows.some(r => r.include && r.foodId)} onClick={() => void register()}>
-              <span className="ms" style={{ fontSize: 20 }}>{phase === 'registering' ? 'progress_activity' : 'check'}</span>
-              {phase === 'registering' ? '登録中…' : `${MEAL_LABEL[meal]}として FatSecret に登録`}
-            </button>
-          </div>
+          {(() => {
+            const n = rows.filter(r => r.include && r.foodId).length
+            const off = phase === 'registering' || n === 0
+            return (
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" style={btn(false)} onClick={reset} disabled={phase === 'registering'}>やめる</button>
+                <button type="button" style={{ ...btn(true, off), flex: 1, minWidth: 0 }} disabled={off} onClick={() => void register()}>
+                  <span className="ms" style={{ fontSize: 20 }}>{phase === 'registering' ? 'progress_activity' : 'check'}</span>
+                  {phase === 'registering' ? '登録中…' : `FatSecret に登録（${n}品）`}
+                </button>
+              </div>
+            )
+          })()}
         </>
       )}
 
