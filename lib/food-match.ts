@@ -88,7 +88,14 @@ export interface Serving {
 
 export interface ChosenServing {
   servingId:    string
-  units:        number   // food_entry.create の number_of_units (serving の倍数)
+  /** serving の何倍か (表示と kcal 計算用)。例: 100 g の serving に対し 250 g → 2.5 */
+  units:        number
+  /**
+   * food_entry.create に渡す number_of_units。FatSecret ではこれは「serving の倍数」ではなく
+   * 「serving の単位での数量」: "100 g" の serving に 250 g 登録するなら 250 (2.5 ではない。
+   * 2.5 を送ると 2.5 g として記録される)。"1 cup" なら 1.5 = 1.5 カップ。
+   */
+  entryUnits:   number
   kcal:         number   // 登録される推定カロリー
   protein:      number
   fat:          number
@@ -110,24 +117,34 @@ function servingGrams(s: Serving): number | null {
 /**
  * 推定グラム数に合わせて serving と number_of_units を決める。
  * 優先順: 純粋なグラム serving ("100 g") > 他の g/ml serving ("1 cup (240g)" 等) > 先頭 serving×1。
+ *
+ * serving の栄養値 (calories 等) は「serving.number_of_units 個ぶん」(例: "100 g" なら 100 g、
+ * "1 cup" なら 1 カップ) の値。登録する数量 entryUnits は serving の単位で数える。
  */
 export function chooseServing(servings: Serving[], grams: number | null): ChosenServing | null {
   const usable = servings.filter(s => s.serving_id)
   if (usable.length === 0) return null
 
-  let s: Serving | undefined, units = 1, exact = false
+  let s: Serving | undefined
+  let exact = false
   if (grams && grams > 0) {
     const pureGram = usable.find(x => servingGrams(x) != null && /^\s*[\d.]*\s*g\s*$/i.test(x.measurement_description ?? ''))
     s = pureGram ?? usable.find(x => servingGrams(x) != null)
-    if (s) { units = grams / servingGrams(s)!; exact = true }
+    exact = s != null
   }
-  if (!s) { s = usable[0]; units = 1 }
+  if (!s) s = usable[0]
 
-  units = Math.max(0.01, Math.round(units * 100) / 100)
+  const ns = num(s.number_of_units) > 0 ? num(s.number_of_units) : 1   // serving が表す数量 (100 g なら 100)
+  const g  = servingGrams(s)
+  // 1 serving (ns 個ぶん) = g グラム。推定グラムに換算できるならそれで、できなければ 1 serving。
+  let entryUnits = exact && grams && g ? (grams / g) * ns : ns
+  entryUnits = Math.max(0.01, Math.round(entryUnits * 100) / 100)
+  const units = entryUnits / ns                              // serving の何倍か
   const r1 = (v: number) => Math.round(v * units * 10) / 10
   return {
     servingId:    s.serving_id!,
-    units,
+    units:        Math.round(units * 1000) / 1000,
+    entryUnits,
     kcal:         Math.round(num(s.calories) * units),
     protein:      r1(num(s.protein)),
     fat:          r1(num(s.fat)),
