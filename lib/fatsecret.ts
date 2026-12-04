@@ -17,6 +17,7 @@ function dateIntToStr(dateInt: number): string {
 // food_entries.get response: { food_entries: { food_entry: entry | entry[] } }
 // or { food_entries: "" } when the day has no entries.
 interface FoodEntry {
+  food_entry_id?:   string
   food_entry_name?: string
   calories?:        string
   protein?:         string
@@ -231,8 +232,26 @@ export interface NewEntry {
   dateInt:   number          // days since epoch (JST 日付)
 }
 
+/**
+ * 登録済みの food entry を food_entries.get で読み戻し、FatSecret 上の実際のカロリーを返す。
+ * 登録内容と日記の実際の値が食い違っていないか確認するために使う (取得できなければ null)。
+ */
+export async function readBackEntryKcal(userId: string, dateInt: number, entryId: string): Promise<number | null> {
+  try {
+    const { token, secret } = await getFatSecretToken(userId)
+    const data = await callFatSecret('food_entries.get', { date: String(dateInt) }, token, secret) as FoodEntriesResponse
+    const fe = data.food_entries
+    if (!fe || typeof fe === 'string' || !fe.food_entry) return null
+    const list = Array.isArray(fe.food_entry) ? fe.food_entry : [fe.food_entry]
+    const hit = list.find(x => x.food_entry_id === entryId)
+    return hit ? Math.round(num(hit.calories)) : null
+  } catch {
+    return null
+  }
+}
+
 /** 1 品を food diary に登録する。戻り値は登録された内容 (確認表示用)。 */
-export async function createFoodEntry(userId: string, e: NewEntry): Promise<ChosenServing & { entryId: string | null }> {
+export async function createFoodEntry(userId: string, e: NewEntry): Promise<ChosenServing & { entryId: string | null; actualKcal: number | null }> {
   const chosen = await previewFood(userId, e.foodId, e.grams)
   if (!chosen) throw new Error('この食品には登録可能な分量(serving)がありません')
 
@@ -241,13 +260,16 @@ export async function createFoodEntry(userId: string, e: NewEntry): Promise<Chos
     food_id:         e.foodId,
     food_entry_name: e.name.slice(0, 100),
     serving_id:      chosen.servingId,
-    number_of_units: String(chosen.units),
+    // serving の倍数ではなく「serving の単位での数量」を渡す (food-match.ts の ChosenServing 参照)。
+    number_of_units: String(chosen.entryUnits),
     meal:            e.meal,
     date:            String(e.dateInt),
   }, token, secret) as { food_entry_id?: { value?: string } | string; error?: { code: number; message: string } }
   if (data.error) throw new Error(`FatSecret food_entry.create: ${data.error.message}`)
   const id = typeof data.food_entry_id === 'object' ? data.food_entry_id?.value : data.food_entry_id
-  return { ...chosen, entryId: id ?? null }
+  // 読み戻して、FatSecret 上の実際のカロリーを確認する (想定とのずれを画面で警告するため)。
+  const actualKcal = id ? await readBackEntryKcal(userId, e.dateInt, id) : null
+  return { ...chosen, entryId: id ?? null, actualKcal }
 }
 
 /** 今日 (JST) の date_int。 */

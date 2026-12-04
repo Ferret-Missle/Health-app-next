@@ -28,7 +28,7 @@ interface Row {
   searching:  boolean
   error:      string | null
 }
-interface RegResult { ok: boolean; name: string; kcal?: number; error?: string }
+interface RegResult { ok: boolean; name: string; kcal?: number; actualKcal?: number | null; error?: string }
 
 type Phase = 'idle' | 'analyzing' | 'review' | 'registering' | 'done'
 
@@ -294,9 +294,15 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
       {phase === 'done' && (
         <>
           {results.map((x, i) => (
+            // FatSecret 上の実際の kcal (読み戻し) が想定と 15% 以上ずれていたら警告する。
             <div key={i} style={{ fontSize: 13, color: x.ok ? c.credit : c.debit, display: 'flex', gap: 6 }}>
               <span className="ms" style={{ fontSize: 18 }}>{x.ok ? 'check_circle' : 'error'}</span>
-              <span>{x.name}{x.ok ? ` — 約${x.kcal}kcal を登録しました` : `: ${x.error}`}</span>
+              <span>
+                {x.name}{x.ok ? ` — 約${x.actualKcal ?? x.kcal}kcal を登録しました` : `: ${x.error}`}
+                {x.ok && x.actualKcal != null && x.kcal != null && Math.abs(x.actualKcal - x.kcal) > Math.max(5, x.kcal * 0.15) && (
+                  <div style={{ color: c.offTrack }}>想定は約{x.kcal}kcalでしたが、FatSecret上は約{x.actualKcal}kcalで記録されています。FatSecretの日記で確認・修正してください。</div>
+                )}
+              </span>
             </div>
           ))}
           <button type="button" style={btn(true)} onClick={reset}>続けて登録する</button>

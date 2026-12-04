@@ -21,7 +21,7 @@ export async function POST(req: NextRequest) {
   if (items.length === 0) return NextResponse.json({ ok: false, message: '登録する品目がありません' }, { status: 400 })
 
   // 重複登録を避けるため直列で処理する (件数が少ないので十分速い)。
-  const results: { ok: boolean; name: string; kcal?: number; units?: number; error?: string }[] = []
+  const results: { ok: boolean; name: string; kcal?: number; actualKcal?: number | null; error?: string }[] = []
   for (const it of items) {
     const name = (it.name ?? '').trim()
     if (!it.foodId || !/^\d+$/.test(it.foodId) || !name) {
@@ -31,7 +31,7 @@ export async function POST(req: NextRequest) {
     const grams = typeof it.grams === 'number' && it.grams > 0 && it.grams <= 5000 ? it.grams : null
     try {
       const r = await createFoodEntry(uid, { foodId: it.foodId, name, grams, meal, dateInt })
-      results.push({ ok: true, name, kcal: r.kcal, units: r.units })
+      results.push({ ok: true, name, kcal: r.kcal, actualKcal: r.actualKcal })
     } catch (e) {
       results.push({ ok: false, name, error: e instanceof Error ? e.message : String(e) })
     }
