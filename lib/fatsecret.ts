@@ -122,7 +122,10 @@ export async function fetchIntakeData(userId: string, startMs: number, endMs: nu
 // ─────────────────────────────────────────────────────────────────────────────
 // Food diary writer (写真から食事を登録)。food_entry.create は OAuth1 のユーザー
 // トークンで署名して呼ぶ (読み取りと同じ連携を流用)。
+// 候補の並べ替え・分量の選択は純粋ロジックとして lib/food-match.ts に分離している。
 // ─────────────────────────────────────────────────────────────────────────────
+import { rankCandidates, chooseServing, type ChosenServing, type Serving, type Ranked, type RankContext } from './food-match'
+export type { ChosenServing } from './food-match'
 
 export type Meal = 'breakfast' | 'lunch' | 'dinner' | 'other'
 export const MEALS: Meal[] = ['breakfast', 'lunch', 'dinner', 'other']
@@ -131,6 +134,7 @@ export interface FoodCandidate {
   foodId:      string
   name:        string
   brand:       string | null
+  foodType:    string | null   // 'Generic' | 'Brand'
   /** 例: "Per 100g - Calories: 52kcal | Fat: 0.17g | Carbs: 13.81g | Protein: 0.26g" */
   description: string
 }
@@ -138,6 +142,7 @@ export interface FoodCandidate {
 interface SearchedFood {
   food_id?: string
   food_name?: string
+  food_type?: string
   brand_name?: string
   food_description?: string
 }
@@ -167,68 +172,41 @@ export async function searchFoods(userId: string, query: string, max = 5): Promi
       foodId:      x.food_id!,
       name:        x.food_name!,
       brand:       x.brand_name ?? null,
+      foodType:    x.food_type ?? (x.brand_name ? 'Brand' : null),
       description: x.food_description ?? '',
     }))
 }
 
-interface Serving {
-  serving_id?:            string
-  serving_description?:   string
-  metric_serving_amount?: string
-  metric_serving_unit?:   string
-  measurement_description?: string
-  number_of_units?:       string
-  calories?:              string
-  protein?:               string
-  fat?:                   string
-  carbohydrate?:          string
+/**
+ * 複数の検索語 (具体的→一般的) で検索して候補を統合し、AI の推定 (kcal/グラム) に
+ * 近い順に並べ替える。1 つの検索語が空振りしても他で拾えるので、日本の料理でも当たりやすい。
+ * 一部の検索語が失敗しても、他が成功していれば候補を返す。
+ */
+export async function searchFoodsRanked(
+  userId: string, queries: string[], ctx: RankContext, limit = 8,
+): Promise<{ candidates: Ranked<FoodCandidate>[]; error: string | null }> {
+  const qs = [...new Set(queries.map(q => q.trim()).filter(Boolean))].slice(0, 3)
+  const settled = await Promise.allSettled(qs.map(q => searchFoods(userId, q, 6)))
+  const seen = new Set<string>()
+  const merged: FoodCandidate[] = []
+  // 検索語ごとに先頭から交互に取り込み、特定の検索語の結果だけが偏らないようにする。
+  const lists = settled.map(r => (r.status === 'fulfilled' ? r.value : []))
+  for (let i = 0; i < 6; i++) {
+    for (const l of lists) {
+      const c = l[i]
+      if (c && !seen.has(c.foodId)) { seen.add(c.foodId); merged.push(c) }
+    }
+  }
+  const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+  const error = merged.length === 0 && failed
+    ? (failed.reason instanceof Error ? failed.reason.message : String(failed.reason))
+    : null
+  return { candidates: rankCandidates(merged, ctx).slice(0, limit), error }
 }
+
 interface FoodGetResponse {
   food?:  { food_id?: string; food_name?: string; servings?: { serving?: Serving | Serving[] } }
   error?: { code: number; message: string }
-}
-
-export interface ChosenServing {
-  servingId:    string
-  units:        number   // number_of_units to register
-  kcal:         number   // 登録される推定カロリー
-  protein:      number
-  fat:          number
-  carbs:        number
-  servingLabel: string
-}
-
-/**
- * 食品の serving 一覧から、推定グラム数に最も合う serving を選び number_of_units を計算する。
- * g 単位の serving (例: "100 g") があればグラムで按分、なければ最初の serving を grams が
- * 分かる範囲でそのまま 1 食分として扱う。
- */
-export function chooseServing(servings: Serving[], grams: number | null): ChosenServing | null {
-  if (servings.length === 0) return null
-  const metricG = (s: Serving) => s.metric_serving_unit === 'g' && num(s.metric_serving_amount) > 0
-  // 「100 g」「1 g」のような純粋なグラム serving を最優先 (按分が正確)。
-  const gram = servings.find(s => metricG(s) && /^\s*\d*\.?\d*\s*g\s*$/i.test(s.measurement_description ?? s.serving_description ?? ''))
-    ?? servings.find(metricG)
-  let s: Serving, units: number
-  if (gram && grams && grams > 0) {
-    s = gram
-    units = grams / num(gram.metric_serving_amount)
-  } else {
-    s = servings[0]
-    units = 1
-  }
-  units = Math.max(0.01, Math.round(units * 100) / 100)
-  // serving の栄養値はその serving 1 つ分。登録する number_of_units は serving の倍数。
-  const k = units
-  return {
-    servingId:    s.serving_id!,
-    units,
-    kcal:         Math.round(num(s.calories) * k),
-    protein:      Math.round(num(s.protein) * k * 10) / 10,
-    fat:          Math.round(num(s.fat) * k * 10) / 10,
-    carbs:        Math.round(num(s.carbohydrate) * k * 10) / 10,
-    servingLabel: s.serving_description ?? '',
-  }
 }
 
 export async function getServings(userId: string, foodId: string): Promise<Serving[]> {
@@ -238,6 +216,11 @@ export async function getServings(userId: string, foodId: string): Promise<Servi
   const sv = data.food?.servings?.serving
   if (!sv) return []
   return Array.isArray(sv) ? sv : [sv]
+}
+
+/** 登録した場合にどう記録されるか (serving・倍数・kcal) を、登録せずに計算する。 */
+export async function previewFood(userId: string, foodId: string, grams: number | null): Promise<ChosenServing | null> {
+  return chooseServing(await getServings(userId, foodId), grams)
 }
 
 export interface NewEntry {
@@ -250,8 +233,7 @@ export interface NewEntry {
 
 /** 1 品を food diary に登録する。戻り値は登録された内容 (確認表示用)。 */
 export async function createFoodEntry(userId: string, e: NewEntry): Promise<ChosenServing & { entryId: string | null }> {
-  const servings = await getServings(userId, e.foodId)
-  const chosen = chooseServing(servings, e.grams)
+  const chosen = await previewFood(userId, e.foodId, e.grams)
   if (!chosen) throw new Error('この食品には登録可能な分量(serving)がありません')
 
   const { token, secret } = await getFatSecretToken(userId)

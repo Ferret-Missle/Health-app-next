@@ -11,7 +11,9 @@ import { getByokKey } from '@/lib/byok'
 type Meal = 'breakfast' | 'lunch' | 'dinner' | 'other'
 const MEAL_LABEL: Record<Meal, string> = { breakfast: '朝食', lunch: '昼食', dinner: '夕食', other: '間食' }
 
-interface Candidate { foodId: string; name: string; brand: string | null; description: string }
+interface Candidate { foodId: string; name: string; brand: string | null; description: string; estKcal: number | null }
+/** 登録した場合に FatSecret に記録される内容 (サーバーで food.get から計算) */
+interface Preview { kcal: number; units: number; servingLabel: string; exact: boolean }
 interface Row {
   key:        number
   include:    boolean
@@ -21,6 +23,8 @@ interface Row {
   kcal:       number | null   // AI の推定
   candidates: Candidate[]
   foodId:     string
+  preview:    Preview | null
+  previewing: boolean
   searching:  boolean
   error:      string | null
 }
@@ -81,7 +85,7 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
       })
       const d = await res.json().catch(() => null) as {
         ok: boolean; message?: string; meal?: Meal | null
-        items?: { name: string; query: string; grams: number | null; kcal: number | null; candidates: Candidate[]; searchError: string | null }[]
+        items?: { name: string; query: string; grams: number | null; kcal: number | null; candidates: Candidate[]; preview: Preview | null; searchError: string | null }[]
       } | null
       if (!d) throw new Error(`サーバーから想定外の応答がありました (${res.status})`)
       if (!res.ok || !d.ok) throw new Error(d.message || `エラー (${res.status})`)
@@ -91,7 +95,7 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
         key: i, include: it.candidates.length > 0, name: it.name, query: it.query,
         grams: it.grams ? String(it.grams) : '', kcal: it.kcal,
         candidates: it.candidates, foodId: it.candidates[0]?.foodId ?? '',
-        searching: false, error: it.searchError,
+        preview: it.preview, previewing: false, searching: false, error: it.searchError,
       })))
       setPhase('review')
     } catch (e) {
@@ -103,14 +107,32 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
     }
   }
 
+  /** 候補またはグラム数を変えたとき、登録時の kcal を取り直す。 */
+  async function refreshPreview(key: number, foodId: string, grams: string) {
+    if (!foodId) return
+    patch(key, { previewing: true })
+    try {
+      const res = await authFetch(`/api/food/preview?${new URLSearchParams({ foodId, grams })}`)
+      const d = await res.json() as { ok: boolean; preview?: Preview | null }
+      // 取得中に別の候補へ切り替えられていたら古い結果は捨てる。
+      setRows(rs => rs.map(r => r.key === key && r.foodId === foodId ? { ...r, preview: d.ok ? d.preview ?? null : null, previewing: false } : r))
+    } catch {
+      patch(key, { previewing: false })
+    }
+  }
+
   async function research(r: Row) {
     patch(r.key, { searching: true, error: null })
     try {
-      const res = await authFetch(`/api/food/search?q=${encodeURIComponent(r.query)}`)
-      const d = await res.json() as { ok: boolean; candidates?: Candidate[]; message?: string }
+      const qs = new URLSearchParams({ q: r.query, grams: r.grams, ...(r.kcal ? { kcal: String(r.kcal) } : {}) })
+      const res = await authFetch(`/api/food/search?${qs}`)
+      const d = await res.json() as { ok: boolean; candidates?: Candidate[]; preview?: Preview | null; message?: string }
       if (!d.ok) throw new Error(d.message || '検索に失敗しました')
       const cs = d.candidates ?? []
-      patch(r.key, { candidates: cs, foodId: cs[0]?.foodId ?? '', include: cs.length > 0, searching: false, error: cs.length ? null : '候補が見つかりません' })
+      patch(r.key, {
+        candidates: cs, foodId: cs[0]?.foodId ?? '', preview: d.preview ?? null,
+        include: cs.length > 0, searching: false, error: cs.length ? null : '候補が見つかりません',
+      })
     } catch (e) {
       patch(r.key, { searching: false, error: e instanceof Error ? e.message : String(e) })
     }
@@ -216,7 +238,8 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
               </label>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                 <input style={{ ...input, width: 70 }} inputMode="numeric" value={r.grams}
-                  onChange={e => patch(r.key, { grams: e.target.value.replace(/[^\d]/g, '') })} aria-label="グラム数" />
+                  onChange={e => patch(r.key, { grams: e.target.value.replace(/[^\d]/g, '') })}
+                  onBlur={() => void refreshPreview(r.key, r.foodId, r.grams)} aria-label="グラム数" />
                 <span style={{ fontSize: 12, color: c.onSurfVar }}>g</span>
                 {r.kcal != null && <span style={{ fontSize: 11.5, color: c.onSurfVar }}>AI推定 約{r.kcal}kcal</span>}
               </div>
@@ -226,16 +249,33 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
                   disabled={r.searching} onClick={() => void research(r)}>{r.searching ? '検索中…' : '再検索'}</button>
               </div>
               {r.candidates.length > 0 ? (
-                <select style={input} value={r.foodId} onChange={e => patch(r.key, { foodId: e.target.value })}>
+                <select style={input} value={r.foodId}
+                  onChange={e => { patch(r.key, { foodId: e.target.value, preview: null }); void refreshPreview(r.key, e.target.value, r.grams) }}>
                   {r.candidates.map(cd => (
                     <option key={cd.foodId} value={cd.foodId}>
-                      {cd.name}{cd.brand ? ` (${cd.brand})` : ''} — {cd.description}
+                      {cd.name}{cd.brand ? ` (${cd.brand})` : ''}{cd.estKcal != null ? ` ≈${cd.estKcal}kcal` : ''} — {cd.description}
                     </option>
                   ))}
                 </select>
               ) : (
                 <div style={{ fontSize: 12, color: c.offTrack }}>{r.error ?? '候補が見つかりません。検索語を英語で直して再検索してください。'}</div>
               )}
+              {r.foodId && (() => {
+                const pv = r.preview
+                const dev = pv && r.kcal ? pv.kcal / r.kcal : null     // AI推定との比
+                const warn = dev != null && (dev < 0.65 || dev > 1.5)
+                return (
+                  <div style={{ fontSize: 12, lineHeight: '18px', color: warn || (pv && !pv.exact) ? c.offTrack : c.onSurfVar }}>
+                    {r.previewing || !pv ? '登録内容を計算中…' : (
+                      <>
+                        登録: <b>約{pv.kcal}kcal</b>（{pv.servingLabel} × {pv.units}）
+                        {warn && r.kcal != null && <div>AIの推定（約{r.kcal}kcal）と差があります。別の候補を選ぶか、グラム数を直してください。</div>}
+                        {!pv.exact && <div>この食品はグラムに換算できないため、1食分で登録されます（量は反映されません）。</div>}
+                      </>
+                    )}
+                  </div>
+                )
+              })()}
             </div>
           ))}
 
