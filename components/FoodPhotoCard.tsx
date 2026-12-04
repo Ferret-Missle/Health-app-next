@@ -39,6 +39,11 @@ async function downscale(file: File): Promise<string> {
   return cv.toDataURL('image/jpeg', 0.82)
 }
 
+/** 今日 (JST) の 'YYYY-MM-DD'。 */
+function todayJst(): string {
+  return new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
+}
+
 function guessMeal(): Meal {
   const h = Number(new Date().toLocaleString('en-US', { hour: 'numeric', hour12: false, timeZone: 'Asia/Tokyo' }))
   return h < 10 ? 'breakfast' : h < 15 ? 'lunch' : h < 21 ? 'dinner' : 'other'
@@ -55,13 +60,14 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
   const [error, setError]   = useState<string | null>(null)
   const [thumb, setThumb]   = useState<string | null>(null)
   const [meal, setMeal]     = useState<Meal>('lunch')
+  const [date, setDate]     = useState<string>(todayJst())   // 登録先の日付 (JST)
   const [rows, setRows]     = useState<Row[]>([])
   const [results, setResults] = useState<RegResult[]>([])
 
   const byokMissing = llm === 'byok' && !getByokKey()
   const patch = (key: number, p: Partial<Row>) => setRows(rs => rs.map(r => r.key === key ? { ...r, ...p } : r))
 
-  const reset = () => { setPhase('idle'); setError(null); setThumb(null); setRows([]); setResults([]) }
+  const reset = () => { setDate(todayJst()); setPhase('idle'); setError(null); setThumb(null); setRows([]); setResults([]) }
 
   async function onFile(file: File | undefined) {
     if (!file) return
@@ -118,7 +124,7 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
       const res = await authFetch('/api/food/register', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          meal,
+          meal, date,
           items: targets.map(r => ({ foodId: r.foodId, name: r.name, grams: Number(r.grams) || null })),
         }),
       })
@@ -186,13 +192,18 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
         <>
           <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
             {thumb && <img src={thumb} alt="" style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 12 }} />}
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <input type="date" value={date} max={todayJst()} aria-label="登録する日付"
+                onChange={e => setDate(e.target.value || todayJst())}
+                style={{ ...input, alignSelf: 'flex-start' }} />
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {(Object.keys(MEAL_LABEL) as Meal[]).map(m => (
                 <button key={m} type="button" onClick={() => setMeal(m)} style={{
                   border: 'none', borderRadius: 999, padding: '6px 14px', fontSize: 12.5, fontWeight: 600, fontFamily: 'inherit', cursor: 'pointer',
                   background: meal === m ? c.primary : c.surfHighest, color: meal === m ? c.onPrimary : c.onSurf,
                 }}>{MEAL_LABEL[m]}</button>
               ))}
+              </div>
             </div>
           </div>
 
