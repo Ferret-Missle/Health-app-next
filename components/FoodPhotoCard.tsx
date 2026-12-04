@@ -49,7 +49,8 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
   llm: 'groq' | 'byok'
   onRegistered: () => void
 }) {
-  const fileRef = useRef<HTMLInputElement>(null)
+  const cameraRef  = useRef<HTMLInputElement>(null)   // capture 付き: カメラ起動
+  const galleryRef = useRef<HTMLInputElement>(null)   // capture なし: アルバム/ファイル選択
   const [phase, setPhase]   = useState<Phase>('idle')
   const [error, setError]   = useState<string | null>(null)
   const [thumb, setThumb]   = useState<string | null>(null)
@@ -91,7 +92,8 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
       setError(e instanceof Error ? e.message : String(e))
       setPhase('idle')
     } finally {
-      if (fileRef.current) fileRef.current.value = ''
+      if (cameraRef.current)  cameraRef.current.value = ''
+      if (galleryRef.current) galleryRef.current.value = ''
     }
   }
 
@@ -151,7 +153,9 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
         <span style={{ fontSize: 15, fontWeight: 600, color: c.onSurf }}>写真で食事を登録</span>
       </div>
 
-      <input ref={fileRef} type="file" accept="image/*" capture="environment" hidden
+      <input ref={cameraRef} type="file" accept="image/*" capture="environment" hidden
+        onChange={e => void onFile(e.target.files?.[0])} />
+      <input ref={galleryRef} type="file" accept="image/*" hidden
         onChange={e => void onFile(e.target.files?.[0])} />
 
       {phase === 'idle' && (
@@ -159,9 +163,14 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
           <div style={{ fontSize: 12.5, lineHeight: '19px', color: c.onSurfVar }}>
             食事の写真を撮るとAIが料理と量を推定し、FatSecret の食事日記に登録します。登録前に内容を確認できます。
           </div>
-          <button type="button" style={btn(true, byokMissing)} disabled={byokMissing} onClick={() => fileRef.current?.click()}>
-            <span className="ms" style={{ fontSize: 20 }}>add_a_photo</span>写真を撮る / 選ぶ
-          </button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" style={{ ...btn(true, byokMissing), flex: 1 }} disabled={byokMissing} onClick={() => cameraRef.current?.click()}>
+              <span className="ms" style={{ fontSize: 20 }}>add_a_photo</span>撮影する
+            </button>
+            <button type="button" style={{ ...btn(false, byokMissing), flex: 1 }} disabled={byokMissing} onClick={() => galleryRef.current?.click()}>
+              <span className="ms" style={{ fontSize: 20 }}>photo_library</span>写真を選ぶ
+            </button>
+          </div>
           {byokMissing && <div style={{ fontSize: 11.5, color: c.offTrack }}>設定でBYOKのAPIキーを入力してください</div>}
         </>
       )}
