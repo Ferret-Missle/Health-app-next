@@ -2,7 +2,8 @@ import { type NextRequest, NextResponse } from 'next/server'
 import type { LlmConfig, LlmError } from '@/lib/groq'
 import { userGuard } from '@/lib/firebase-admin'
 import { analyzeFoodPhoto } from '@/lib/food-photo'
-import { searchFoods, type FoodCandidate } from '@/lib/fatsecret'
+import { searchFoodsRanked, previewFood, type FoodCandidate, type ChosenServing } from '@/lib/fatsecret'
+import type { Ranked } from '@/lib/food-match'
 import { estimateQuota, getCachedRpd, recordUsage, cacheRpd } from '@/lib/quota'
 
 export const dynamic = 'force-dynamic'
@@ -47,13 +48,15 @@ export async function POST(req: NextRequest) {
     }, { status: err.status === 429 ? 429 : 502 })
   }
 
-  // 各品目で FatSecret を検索 (並列)。1件失敗しても他は返す。
+  // 各品目で FatSecret を検索 (並列)。検索語を複数使い、AI の推定 (kcal/グラム) に近い候補を
+  // 先頭にする。先頭候補は、登録した場合の kcal を事前に計算して確認画面に出す。
+  // 1件失敗しても他は返す。
   const items = await Promise.all(analysis.items.map(async it => {
-    let candidates: FoodCandidate[] = []
-    let searchError: string | null = null
-    try { candidates = await searchFoods(uid, it.query, 5) }
-    catch (e) { searchError = e instanceof Error ? e.message : String(e) }
-    return { ...it, candidates, searchError }
+    const { candidates, error } = await searchFoodsRanked(uid, it.queries, { aiKcal: it.kcal, grams: it.grams })
+    let preview: ChosenServing | null = null
+    if (candidates[0]) preview = await previewFood(uid, candidates[0].foodId, it.grams).catch(() => null)
+    const out: Ranked<FoodCandidate>[] = candidates
+    return { name: it.name, query: it.query, grams: it.grams, kcal: it.kcal, candidates: out, preview, searchError: error }
   }))
 
   return NextResponse.json({ ok: true, meal: analysis.meal, items })
