@@ -1,0 +1,249 @@
+'use client'
+
+import { useRef, useState } from 'react'
+import type { C } from '@/lib/colors'
+import { authFetch } from '@/lib/authFetch'
+import { getByokKey } from '@/lib/byok'
+
+// 写真 → AI が品目/量を推定 → FatSecret の食品候補を確認 → 1タップで food diary に登録。
+// 誤認識がそのまま日記に入らないよう、登録前に必ず確認画面を挟む。
+
+type Meal = 'breakfast' | 'lunch' | 'dinner' | 'other'
+const MEAL_LABEL: Record<Meal, string> = { breakfast: '朝食', lunch: '昼食', dinner: '夕食', other: '間食' }
+
+interface Candidate { foodId: string; name: string; brand: string | null; description: string }
+interface Row {
+  key:        number
+  include:    boolean
+  name:       string
+  query:      string
+  grams:      string          // 入力欄用 (文字列)
+  kcal:       number | null   // AI の推定
+  candidates: Candidate[]
+  foodId:     string
+  searching:  boolean
+  error:      string | null
+}
+interface RegResult { ok: boolean; name: string; kcal?: number; error?: string }
+
+type Phase = 'idle' | 'analyzing' | 'review' | 'registering' | 'done'
+
+/** 長辺 1024px の JPEG に縮小 (通信量・Vercel の 4.5MB 制限・AI のトークン対策)。 */
+async function downscale(file: File): Promise<string> {
+  const bmp = await createImageBitmap(file)
+  const r = Math.min(1, 1024 / Math.max(bmp.width, bmp.height))
+  const cv = document.createElement('canvas')
+  cv.width = Math.round(bmp.width * r); cv.height = Math.round(bmp.height * r)
+  cv.getContext('2d')!.drawImage(bmp, 0, 0, cv.width, cv.height)
+  bmp.close()
+  return cv.toDataURL('image/jpeg', 0.82)
+}
+
+function guessMeal(): Meal {
+  const h = Number(new Date().toLocaleString('en-US', { hour: 'numeric', hour12: false, timeZone: 'Asia/Tokyo' }))
+  return h < 10 ? 'breakfast' : h < 15 ? 'lunch' : h < 21 ? 'dinner' : 'other'
+}
+
+export default function FoodPhotoCard({ c, llm, onRegistered }: {
+  c: C
+  llm: 'groq' | 'byok'
+  onRegistered: () => void
+}) {
+  const fileRef = useRef<HTMLInputElement>(null)
+  const [phase, setPhase]   = useState<Phase>('idle')
+  const [error, setError]   = useState<string | null>(null)
+  const [thumb, setThumb]   = useState<string | null>(null)
+  const [meal, setMeal]     = useState<Meal>('lunch')
+  const [rows, setRows]     = useState<Row[]>([])
+  const [results, setResults] = useState<RegResult[]>([])
+
+  const byokMissing = llm === 'byok' && !getByokKey()
+  const patch = (key: number, p: Partial<Row>) => setRows(rs => rs.map(r => r.key === key ? { ...r, ...p } : r))
+
+  const reset = () => { setPhase('idle'); setError(null); setThumb(null); setRows([]); setResults([]) }
+
+  async function onFile(file: File | undefined) {
+    if (!file) return
+    setError(null); setPhase('analyzing')
+    try {
+      const image = await downscale(file)
+      setThumb(image)
+      const res = await authFetch('/api/food/analyze', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image, provider: llm, apiKey: llm === 'byok' ? getByokKey() : undefined }),
+      })
+      const d = await res.json().catch(() => null) as {
+        ok: boolean; message?: string; meal?: Meal | null
+        items?: { name: string; query: string; grams: number | null; kcal: number | null; candidates: Candidate[]; searchError: string | null }[]
+      } | null
+      if (!d) throw new Error(`サーバーから想定外の応答がありました (${res.status})`)
+      if (!res.ok || !d.ok) throw new Error(d.message || `エラー (${res.status})`)
+      if (!d.items || d.items.length === 0) throw new Error('食べ物が見つかりませんでした。別の写真でお試しください。')
+      setMeal(d.meal ?? guessMeal())
+      setRows(d.items.map((it, i) => ({
+        key: i, include: it.candidates.length > 0, name: it.name, query: it.query,
+        grams: it.grams ? String(it.grams) : '', kcal: it.kcal,
+        candidates: it.candidates, foodId: it.candidates[0]?.foodId ?? '',
+        searching: false, error: it.searchError,
+      })))
+      setPhase('review')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      setPhase('idle')
+    } finally {
+      if (fileRef.current) fileRef.current.value = ''
+    }
+  }
+
+  async function research(r: Row) {
+    patch(r.key, { searching: true, error: null })
+    try {
+      const res = await authFetch(`/api/food/search?q=${encodeURIComponent(r.query)}`)
+      const d = await res.json() as { ok: boolean; candidates?: Candidate[]; message?: string }
+      if (!d.ok) throw new Error(d.message || '検索に失敗しました')
+      const cs = d.candidates ?? []
+      patch(r.key, { candidates: cs, foodId: cs[0]?.foodId ?? '', include: cs.length > 0, searching: false, error: cs.length ? null : '候補が見つかりません' })
+    } catch (e) {
+      patch(r.key, { searching: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  }
+
+  async function register() {
+    const targets = rows.filter(r => r.include && r.foodId)
+    if (targets.length === 0) return
+    setPhase('registering'); setError(null)
+    try {
+      const res = await authFetch('/api/food/register', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          meal,
+          items: targets.map(r => ({ foodId: r.foodId, name: r.name, grams: Number(r.grams) || null })),
+        }),
+      })
+      const d = await res.json().catch(() => null) as { ok: boolean; message?: string; results?: RegResult[] } | null
+      if (!d) throw new Error(`サーバーから想定外の応答がありました (${res.status})`)
+      if (!d.results) throw new Error(d.message || `エラー (${res.status})`)
+      setResults(d.results)
+      setPhase('done')
+      if (d.results.some(x => x.ok)) onRegistered()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      setPhase('review')
+    }
+  }
+
+  const card: React.CSSProperties = { background: c.surfLow, borderRadius: 24, padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }
+  const btn = (primary: boolean, disabled = false): React.CSSProperties => ({
+    border: 'none', borderRadius: 999, height: 44, padding: '0 20px', fontSize: 14, fontWeight: 600, fontFamily: 'inherit',
+    background: disabled ? c.surfHighest : primary ? c.primary : c.surfHighest,
+    color: disabled ? c.onSurfVar : primary ? c.onPrimary : c.onSurf,
+    cursor: disabled ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
+  })
+  const input: React.CSSProperties = {
+    border: `1px solid ${c.outlineVar}`, borderRadius: 10, background: c.surface, color: c.onSurf,
+    fontSize: 13, fontFamily: 'inherit', padding: '8px 10px', minWidth: 0,
+  }
+
+  return (
+    <div style={card}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span className="ms" style={{ fontSize: 22, color: c.primary }}>photo_camera</span>
+        <span style={{ fontSize: 15, fontWeight: 600, color: c.onSurf }}>写真で食事を登録</span>
+      </div>
+
+      <input ref={fileRef} type="file" accept="image/*" capture="environment" hidden
+        onChange={e => void onFile(e.target.files?.[0])} />
+
+      {phase === 'idle' && (
+        <>
+          <div style={{ fontSize: 12.5, lineHeight: '19px', color: c.onSurfVar }}>
+            食事の写真を撮るとAIが料理と量を推定し、FatSecret の食事日記に登録します。登録前に内容を確認できます。
+          </div>
+          <button type="button" style={btn(true, byokMissing)} disabled={byokMissing} onClick={() => fileRef.current?.click()}>
+            <span className="ms" style={{ fontSize: 20 }}>add_a_photo</span>写真を撮る / 選ぶ
+          </button>
+          {byokMissing && <div style={{ fontSize: 11.5, color: c.offTrack }}>設定でBYOKのAPIキーを入力してください</div>}
+        </>
+      )}
+
+      {phase === 'analyzing' && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, color: c.onSurfVar }}>
+          <span className="ms" style={{ fontSize: 20, animation: 'spin 1s linear infinite' }}>progress_activity</span>
+          写真を解析して食品を検索しています…
+        </div>
+      )}
+
+      {(phase === 'review' || phase === 'registering') && (
+        <>
+          <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+            {thumb && <img src={thumb} alt="" style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 12 }} />}
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {(Object.keys(MEAL_LABEL) as Meal[]).map(m => (
+                <button key={m} type="button" onClick={() => setMeal(m)} style={{
+                  border: 'none', borderRadius: 999, padding: '6px 14px', fontSize: 12.5, fontWeight: 600, fontFamily: 'inherit', cursor: 'pointer',
+                  background: meal === m ? c.primary : c.surfHighest, color: meal === m ? c.onPrimary : c.onSurf,
+                }}>{MEAL_LABEL[m]}</button>
+              ))}
+            </div>
+          </div>
+
+          {rows.map(r => (
+            <div key={r.key} style={{ background: c.surface, borderRadius: 16, padding: 12, display: 'flex', flexDirection: 'column', gap: 8, opacity: r.include ? 1 : .55 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="checkbox" checked={r.include} disabled={!r.foodId}
+                  onChange={e => patch(r.key, { include: e.target.checked })} />
+                <input style={{ ...input, flex: 1 }} value={r.name} onChange={e => patch(r.key, { name: e.target.value })} aria-label="名前" />
+              </label>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <input style={{ ...input, width: 70 }} inputMode="numeric" value={r.grams}
+                  onChange={e => patch(r.key, { grams: e.target.value.replace(/[^\d]/g, '') })} aria-label="グラム数" />
+                <span style={{ fontSize: 12, color: c.onSurfVar }}>g</span>
+                {r.kcal != null && <span style={{ fontSize: 11.5, color: c.onSurfVar }}>AI推定 約{r.kcal}kcal</span>}
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input style={{ ...input, flex: 1 }} value={r.query} onChange={e => patch(r.key, { query: e.target.value })} aria-label="検索語" />
+                <button type="button" style={{ ...btn(false, r.searching), height: 34, padding: '0 12px', fontSize: 12 }}
+                  disabled={r.searching} onClick={() => void research(r)}>{r.searching ? '検索中…' : '再検索'}</button>
+              </div>
+              {r.candidates.length > 0 ? (
+                <select style={input} value={r.foodId} onChange={e => patch(r.key, { foodId: e.target.value })}>
+                  {r.candidates.map(cd => (
+                    <option key={cd.foodId} value={cd.foodId}>
+                      {cd.name}{cd.brand ? ` (${cd.brand})` : ''} — {cd.description}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div style={{ fontSize: 12, color: c.offTrack }}>{r.error ?? '候補が見つかりません。検索語を英語で直して再検索してください。'}</div>
+              )}
+            </div>
+          ))}
+
+          {error && <div style={{ fontSize: 12.5, color: c.offTrack }}>{error}</div>}
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" style={{ ...btn(false), flex: 0 }} onClick={reset} disabled={phase === 'registering'}>やめる</button>
+            <button type="button" style={{ ...btn(true, phase === 'registering' || !rows.some(r => r.include && r.foodId)), flex: 1 }}
+              disabled={phase === 'registering' || !rows.some(r => r.include && r.foodId)} onClick={() => void register()}>
+              <span className="ms" style={{ fontSize: 20 }}>{phase === 'registering' ? 'progress_activity' : 'check'}</span>
+              {phase === 'registering' ? '登録中…' : `${MEAL_LABEL[meal]}として FatSecret に登録`}
+            </button>
+          </div>
+        </>
+      )}
+
+      {phase === 'done' && (
+        <>
+          {results.map((x, i) => (
+            <div key={i} style={{ fontSize: 13, color: x.ok ? c.credit : c.debit, display: 'flex', gap: 6 }}>
+              <span className="ms" style={{ fontSize: 18 }}>{x.ok ? 'check_circle' : 'error'}</span>
+              <span>{x.name}{x.ok ? ` — 約${x.kcal}kcal を登録しました` : `: ${x.error}`}</span>
+            </div>
+          ))}
+          <button type="button" style={btn(true)} onClick={reset}>続けて登録する</button>
+        </>
+      )}
+
+      {phase === 'idle' && error && <div style={{ fontSize: 12.5, color: c.offTrack }}>{error}</div>}
+    </div>
+  )
+}

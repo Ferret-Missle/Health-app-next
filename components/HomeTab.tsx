@@ -5,9 +5,11 @@ import { useAdvice } from '@/lib/useAdvice'
 import { useLinkStatus } from '@/lib/useLinkStatus'
 import { getByokKey } from '@/lib/byok'
 import { fx } from '@/lib/data'
+import { RECENT_SYNC_DAYS } from '@/lib/useHealthData'
 import InfoTip from './InfoTip'
+import FoodPhotoCard from './FoodPhotoCard'
 
-export default function HomeTab({ s, set, c, data, daysLeft, dailyTarget, curW, remainKg, pct, onTrack, today, weeklyAdvice, userEmail }: TabProps) {
+export default function HomeTab({ s, set, c, data, daysLeft, dailyTarget, curW, remainKg, pct, onTrack, today, weeklyAdvice, userEmail, sync }: TabProps) {
   const fmt = (n: number) => Math.round(n).toLocaleString('ja-JP')
   const link = useLinkStatus()
   // List providers that still need linking (only shown when something is missing).
@@ -125,6 +127,11 @@ export default function HomeTab({ s, set, c, data, daysLeft, dailyTarget, curW, 
           <div style={{ alignSelf: 'flex-end', fontSize: 11, color: c.onSurfVar }}>消費 − 摂取</div>
         </div>
       </div>
+
+      {/* 写真で食事登録 (FatSecret 連携済みのときのみ) */}
+      {!link.loading && link.fatsecret && (
+        <FoodPhotoCard c={c} llm={s.llm} onRegistered={() => void sync(RECENT_SYNC_DAYS)} />
+      )}
 
       {/* Goal progress card */}
       <div style={{ background: c.surfLow, borderRadius: 24, padding: 20 }}>
