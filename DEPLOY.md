@@ -39,6 +39,7 @@ Vercel の **New Project → Import** でこのリポジトリを選ぶ。Root D
 | `FATSECRET_CONSUMER_KEY` / `FATSECRET_CONSUMER_SECRET` | FatSecret OAuth1 | |
 | `GEMINI_API_KEY` | LLM (Gemini 無料枠 / Google AI Studio) | 旧 `GROQ_API_KEY` からの移行で新規登録 |
 | `GEMINI_MODEL` / `GROQ_TPD_LIMIT` / `GROQ_BOOTSTRAP_TOKENS` | LLM 調整 | 任意。未設定で既定値（`GEMINI_MODEL` 既定 `gemini-3.8-flash`） |
+| `GEMINI_RPD_LIMIT` / `GEMINI_PHOTO_BOOTSTRAP_TOKENS` | 無料枠メーター調整 | 任意。`GEMINI_RPD_LIMIT` に 1 日のリクエスト上限を入れると、その上限でも残り回数を制限する。`GEMINI_PHOTO_BOOTSTRAP_TOKENS` は写真登録 1 回あたりの平均トークンの初期値（既定 3000、履歴が溜まると実測平均に置き換わる）。無料枠の残りは **本アプリの記録に基づく目安**。集計の区切りは Gemini のリセットに合わせ太平洋時間 0 時（日本時間 17 時、夏時間は 16 時） |
 | `TOKEN_ENCRYPTION_KEY` | トークン暗号化鍵 | **ローカルと同じ値**にしないと既存暗号化行を復号できない |
 | `FIREBASE_SERVICE_ACCOUNT` | Admin SDK 鍵JSON | サービスアカウントJSONの中身まるごと。`private_key`の改行はコード側で復元 |
 | `ALLOWED_EMAILS` | 許可するユーザのGmail（カンマ区切り） | 例 `me@gmail.com, wife@gmail.com`。ここに無いアカウントは403。`email_verified` 必須 |

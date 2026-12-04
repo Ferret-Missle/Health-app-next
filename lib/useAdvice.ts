@@ -8,6 +8,8 @@ export interface QuotaInfo {
   tokensUsed:     number
   avgPerQuestion: number
   remainingRpd:   number | null
+  limitTokens:    number   // 1 日のトークン予算
+  resetAt:        number   // 次回リセット時刻 (epoch ms)
 }
 
 export type AdviceStatus = 'idle' | 'loading' | 'done' | 'error' | 'exhausted'

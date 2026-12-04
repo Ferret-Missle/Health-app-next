@@ -9,6 +9,14 @@ import { estimateQuota, getCachedRpd, recordUsage, cacheRpd } from '@/lib/quota'
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
 
+// GET: 写真登録に使える残り回数の見積もり (LLM は呼ばない)。ホームの無料枠メーター用。
+export async function GET(req: NextRequest) {
+  const auth = await userGuard(req)
+  if (auth instanceof NextResponse) return auth
+  const quota = await estimateQuota(auth.uid, getCachedRpd(auth.uid), 'groq', 'photo')
+  return NextResponse.json({ quota })
+}
+
 // POST { image: 'data:image/jpeg;base64,...', note?, provider?, apiKey?, baseUrl?, model? }
 // → { ok, meal, items: [{ name, query, grams, kcal, candidates: FoodCandidate[] }] }
 export async function POST(req: NextRequest) {
@@ -25,9 +33,9 @@ export async function POST(req: NextRequest) {
 
   const provider = body.provider ?? 'groq'
   if (provider === 'groq') {
-    const pre = await estimateQuota(uid, getCachedRpd(uid))
+    const pre = await estimateQuota(uid, getCachedRpd(uid), 'groq', 'photo')
     if (pre.exhausted) {
-      return NextResponse.json({ ok: false, reason: 'quota_exhausted', message: '本日のAI無料クォータを使い切りました' }, { status: 429 })
+      return NextResponse.json({ ok: false, reason: 'quota_exhausted', quota: pre, message: '本日のAI無料クォータを使い切りました' }, { status: 429 })
     }
   }
 
@@ -35,7 +43,7 @@ export async function POST(req: NextRequest) {
   let analysis
   try {
     analysis = await analyzeFoodPhoto(image, body.note, cfg)
-    await recordUsage(uid, analysis.result.promptTokens, analysis.result.compTokens, provider)
+    await recordUsage(uid, analysis.result.promptTokens, analysis.result.compTokens, provider, 'photo')
     cacheRpd(uid, analysis.result.rateLimit)
   } catch (e) {
     const err = e as LlmError
@@ -59,5 +67,7 @@ export async function POST(req: NextRequest) {
     return { name: it.name, query: it.query, grams: it.grams, kcal: it.kcal, candidates: out, preview, searchError: error }
   }))
 
-  return NextResponse.json({ ok: true, meal: analysis.meal, items })
+  // 今回の消費を反映した残り回数を返す (UI のメーターを更新)。BYOK は自分のキーの枠なので対象外。
+  const quota = provider === 'groq' ? await estimateQuota(uid, getCachedRpd(uid), 'groq', 'photo') : null
+  return NextResponse.json({ ok: true, meal: analysis.meal, items, quota })
 }

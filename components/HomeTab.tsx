@@ -6,6 +6,7 @@ import { useLinkStatus } from '@/lib/useLinkStatus'
 import { getByokKey } from '@/lib/byok'
 import { fx } from '@/lib/data'
 import { RECENT_SYNC_DAYS } from '@/lib/useHealthData'
+import { formatReset } from '@/lib/quotaFormat'
 import InfoTip from './InfoTip'
 import FoodPhotoCard from './FoodPhotoCard'
 
@@ -205,7 +206,7 @@ export default function HomeTab({ s, set, c, data, daysLeft, dailyTarget, curW, 
                     : byokMissing
                       ? '設定でBYOKのAPIキーを入力すると、アドバイスを生成できます。'
                       : exhausted
-                        ? '本日のGemini無料クォータを使い切りました。深夜にリセットされます。設定からBYOK(自分のAPIキー)に切り替えるとすぐ利用できます。'
+                        ? '本日のGemini無料クォータを使い切りました。リセット後に再開できます。設定からBYOK(自分のAPIキー)に切り替えるとすぐ利用できます。'
                         : '直近1週間の食事・運動・体重の予実乖離をもとに、改善ポイントを提案します。'}
             </div>
           </div>
@@ -230,7 +231,7 @@ export default function HomeTab({ s, set, c, data, daysLeft, dailyTarget, curW, 
               {s.llm === 'byok'
                 ? (byokMissing ? '設定でAPIキーを入力してください' : 'BYOK(自分のAPIキー)を使用')
                 : quota
-                  ? exhausted ? '本日のクォータを使い切りました' : `本日あと約 ${quota.remaining} 回 ・ 深夜にリセット`
+                  ? exhausted ? `本日のクォータを使い切りました ・ ${quota.resetAt ? formatReset(quota.resetAt) : ''}` : `本日あと約 ${quota.remaining} 回 ・ ${formatReset(quota.resetAt)}`
                   : 'クォータを確認中…'}
             </span>
           </div>
