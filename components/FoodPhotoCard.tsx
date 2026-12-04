@@ -1,9 +1,11 @@
 'use client'
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { C } from '@/lib/colors'
 import { authFetch } from '@/lib/authFetch'
 import { getByokKey } from '@/lib/byok'
+import type { QuotaInfo } from '@/lib/useAdvice'
+import { formatReset } from '@/lib/quotaFormat'
 
 // 写真 → AI が品目/量を推定 → FatSecret の食品候補を確認 → 1タップで food diary に登録。
 // 誤認識がそのまま日記に入らないよう、登録前に必ず確認画面を挟む。
@@ -74,8 +76,29 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
   const [date, setDate]     = useState<string>(todayJst())   // 登録先の日付 (JST)
   const [rows, setRows]     = useState<Row[]>([])
   const [results, setResults] = useState<RegResult[]>([])
+  // Gemini 無料枠の残り (写真登録に換算した目安)。BYOK は自分のキーの枠なので対象外。
+  const [quota, setQuota]   = useState<QuotaInfo | null>(null)
+  const [now, setNow]       = useState(() => Date.now())
+
+  const loadQuota = () => {
+    authFetch('/api/food/analyze', { cache: 'no-store' })
+      .then(r => r.json())
+      .then((d: { quota?: QuotaInfo }) => { if (d.quota) setQuota(d.quota) })
+      .catch(() => {})
+  }
+  useEffect(() => { if (llm === 'groq') loadQuota() }, [llm])
+  // 残り時間表示を 1 分ごとに更新し、リセット時刻を過ぎたら取り直す。
+  useEffect(() => {
+    const t = setInterval(() => {
+      setNow(Date.now())
+      if (llm === 'groq' && quota && Date.now() >= quota.resetAt) loadQuota()
+    }, 60_000)
+    return () => clearInterval(t)
+  }, [llm, quota])
 
   const byokMissing = llm === 'byok' && !getByokKey()
+  const exhausted   = llm === 'groq' && (quota?.exhausted ?? false)
+  const blocked     = byokMissing || exhausted
   const patch = (key: number, p: Partial<Row>) => setRows(rs => rs.map(r => r.key === key ? { ...r, ...p } : r))
 
   const reset = () => { setDate(todayJst()); setPhase('idle'); setError(null); setThumb(null); setRows([]); setResults([]) }
@@ -91,10 +114,11 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
         body: JSON.stringify({ image, provider: llm, apiKey: llm === 'byok' ? getByokKey() : undefined }),
       })
       const d = await res.json().catch(() => null) as {
-        ok: boolean; message?: string; meal?: Meal | null
+        ok: boolean; message?: string; meal?: Meal | null; quota?: QuotaInfo | null
         items?: { name: string; query: string; grams: number | null; kcal: number | null; candidates: Candidate[]; preview: Preview | null; searchError: string | null }[]
       } | null
       if (!d) throw new Error(`サーバーから想定外の応答がありました (${res.status})`)
+      if (d.quota) setQuota(d.quota)
       if (!res.ok || !d.ok) throw new Error(d.message || `エラー (${res.status})`)
       if (!d.items || d.items.length === 0) throw new Error('食べ物が見つかりませんでした。別の写真でお試しください。')
       setMeal(d.meal ?? guessMeal())
@@ -182,6 +206,39 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
     fontSize: 13, fontFamily: 'inherit', padding: '8px 10px', minWidth: 0, boxSizing: 'border-box',
   }
 
+  const meter = (
+    <div style={{ background: c.surface, borderRadius: 12, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+      {llm === 'byok' ? (
+        <div style={{ fontSize: 11.5, color: c.onSurfVar }}>BYOK（自分のAPIキー）を使用中のため、無料枠の残りは表示しません。</div>
+      ) : !quota ? (
+        <div style={{ fontSize: 11.5, color: c.onSurfVar }}>AI無料枠を確認中…</div>
+      ) : (
+        <>
+          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontSize: 12, color: c.onSurfVar, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="ms" style={{ fontSize: 15 }}>bolt</span>AI無料枠
+            </span>
+            <span style={{ fontSize: 13, fontWeight: 600, fontFeatureSettings: '"tnum"', color: quota.exhausted || quota.remaining <= 2 ? c.offTrack : c.onSurf }}>
+              {quota.exhausted ? '使い切りました' : `写真登録 あと約${quota.remaining}回`}
+            </span>
+          </div>
+          <div style={{ height: 6, borderRadius: 999, background: c.surfHighest, overflow: 'hidden' }}
+            role="progressbar" aria-valuemin={0} aria-valuemax={100}
+            aria-valuenow={Math.min(100, Math.round(quota.tokensUsed / quota.limitTokens * 100))} aria-label="本日のAI無料枠の使用率">
+            <div style={{
+              height: '100%', borderRadius: 999, transition: 'width .4s',
+              width: `${Math.min(100, quota.tokensUsed / quota.limitTokens * 100)}%`,
+              background: quota.exhausted || quota.remaining <= 2 ? c.offTrack : c.primary,
+            }} />
+          </div>
+          <div style={{ fontSize: 11, lineHeight: '16px', color: c.onSurfVar }}>
+            {formatReset(quota.resetAt, now)}。アドバイスと共有の目安です。
+          </div>
+        </>
+      )}
+    </div>
+  )
+
   return (
     <div style={card}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -199,11 +256,12 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
           <div style={{ fontSize: 12.5, lineHeight: '19px', color: c.onSurfVar }}>
             食事の写真を撮るとAIが料理と量を推定し、FatSecret の食事日記に登録します。登録前に内容を確認できます。
           </div>
+          {meter}
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" style={{ ...btn(true, byokMissing), flex: 1 }} disabled={byokMissing} onClick={() => cameraRef.current?.click()}>
+            <button type="button" style={{ ...btn(true, blocked), flex: 1 }} disabled={blocked} onClick={() => cameraRef.current?.click()}>
               <span className="ms" style={{ fontSize: 20 }}>add_a_photo</span>撮影する
             </button>
-            <button type="button" style={{ ...btn(false, byokMissing), flex: 1 }} disabled={byokMissing} onClick={() => galleryRef.current?.click()}>
+            <button type="button" style={{ ...btn(false, blocked), flex: 1 }} disabled={blocked} onClick={() => galleryRef.current?.click()}>
               <span className="ms" style={{ fontSize: 20 }}>photo_library</span>写真を選ぶ
             </button>
           </div>
@@ -343,7 +401,8 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
               </span>
             </div>
           ))}
-          <button type="button" style={btn(true)} onClick={reset}>続けて登録する</button>
+          {meter}
+          <button type="button" style={btn(true, blocked)} disabled={blocked} onClick={reset}>続けて登録する</button>
         </>
       )}
 

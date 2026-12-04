@@ -1,74 +1,107 @@
 import { sql } from './db'
 import type { RateLimit } from './groq'
 
-// Daily token budget (TPD) for the "本日あと約N回" estimate. Not exposed via
-// headers, so we track it ourselves in llm_usage and reset at JST midnight
-// (NFR-7 / §143). Default tuned so the count visibly decrements: one advice run
-// is ~1,200 tokens, and 24,000 ≈ 20 runs/day. Override with GROQ_TPD_LIMIT.
-const TPD_LIMIT     = parseInt(process.env.GROQ_TPD_LIMIT || '24000', 10)
-const BOOTSTRAP_AVG = parseInt(process.env.GROQ_BOOTSTRAP_TOKENS || '1200', 10) // avg tokens/question before we have history
+// Gemini 無料枠の自己管理 (本日あと約N回 / リセットまでの時間)。
+//
+// - 使用量は自前で llm_usage に記録して数える (Gemini は残量ヘッダーを返さない)。
+// - Gemini の日次クォータは **太平洋時間の 0 時 (日本時間 17 時 / 夏時間は 16 時)** にリセットされるため、
+//   集計の区切りも太平洋時間にする (日本時間 0 時で区切ると、まだ Google 側で消費済みの分を忘れてしまう)。
+// - 1 日のトークン予算 TPD_LIMIT をアドバイスと写真登録で共有する。写真は 1 回あたりのトークンが
+//   アドバイスと違うため、平均は用途 (kind) ごとの直近 5 回で出す。
+//   用途の区別はスキーマ変更を避けるため provider 列に ':photo' を付けて記録する。
+// - GEMINI_RPD_LIMIT (任意) を設定すると、1 日のリクエスト数の上限でも残りを制限する。
+const TPD_LIMIT        = parseInt(process.env.GROQ_TPD_LIMIT || '24000', 10)
+const RPD_LIMIT        = parseInt(process.env.GEMINI_RPD_LIMIT || '0', 10) || null
+const BOOTSTRAP_ADVICE = parseInt(process.env.GROQ_BOOTSTRAP_TOKENS || '1200', 10)   // 履歴がないときの 1 回あたり平均
+const BOOTSTRAP_PHOTO  = parseInt(process.env.GEMINI_PHOTO_BOOTSTRAP_TOKENS || '3000', 10)
+const QUOTA_TZ         = 'America/Los_Angeles'
+
+export type QuotaKind = 'advice' | 'photo'
 
 export interface QuotaEstimate {
-  remaining:     number   // 本日あと約N回
-  exhausted:     boolean
-  tokensUsed:    number   // today's tokens (JST)
-  avgPerQuestion: number  // moving avg used in the estimate
-  remainingRpd:  number | null  // from last response header, if known
+  remaining:      number   // 本日あと約N回 (kind の用途で換算)
+  exhausted:      boolean
+  tokensUsed:     number   // 今日 (リセット周期) に使ったトークン
+  limitTokens:    number   // 1 日のトークン予算 (進捗バー用)
+  avgPerQuestion: number   // 見積もりに使った 1 回あたり平均トークン
+  remainingRpd:   number | null  // 直近の応答ヘッダー、または GEMINI_RPD_LIMIT 由来の残りリクエスト数
+  resetAt:        number   // 次回リセット時刻 (epoch ms)
 }
 
-/** Today's (JST) total tokens and the moving-average tokens per question. */
-async function todayUsage(userId: string, provider = 'groq'): Promise<{ used: number; avg: number; count: number }> {
+/** 用途ごとに provider 列へ書く値。advice は従来どおり、photo は ':photo' を付ける。 */
+const tagOf = (provider: string, kind: QuotaKind) => (kind === 'photo' ? `${provider}:photo` : provider)
+
+/** 現在のリセット周期 (太平洋時間の日付) の開始・終了 (epoch 秒)。夏時間も DB が正しく扱う。 */
+async function resetWindow(): Promise<{ startMs: number; resetMs: number }> {
   const rows = await sql`
-    SELECT prompt_tokens, comp_tokens
-    FROM llm_usage
-    WHERE user_id = ${userId} AND provider = ${provider}
-      AND DATE(used_at AT TIME ZONE 'Asia/Tokyo') = DATE(NOW() AT TIME ZONE 'Asia/Tokyo')
-    ORDER BY used_at DESC
-  ` as { prompt_tokens: number; comp_tokens: number }[]
+    SELECT
+      EXTRACT(EPOCH FROM date_trunc('day', NOW() AT TIME ZONE ${QUOTA_TZ}) AT TIME ZONE ${QUOTA_TZ}) AS start_s,
+      EXTRACT(EPOCH FROM (date_trunc('day', NOW() AT TIME ZONE ${QUOTA_TZ}) + INTERVAL '1 day') AT TIME ZONE ${QUOTA_TZ}) AS reset_s
+  ` as { start_s: string; reset_s: string }[]
+  return { startMs: Number(rows[0].start_s) * 1000, resetMs: Number(rows[0].reset_s) * 1000 }
+}
 
-  const used = rows.reduce((s, r) => s + (r.prompt_tokens ?? 0) + (r.comp_tokens ?? 0), 0)
+type Row = { prompt_tokens: number; comp_tokens: number }
+const total = (rows: Row[]) => rows.reduce((s, r) => s + (r.prompt_tokens ?? 0) + (r.comp_tokens ?? 0), 0)
 
-  // Moving average over the last few requests (today + recent), bootstrap when empty.
-  const recent = await sql`
-    SELECT prompt_tokens, comp_tokens
-    FROM llm_usage
-    WHERE user_id = ${userId} AND provider = ${provider}
-    ORDER BY used_at DESC
-    LIMIT 5
-  ` as { prompt_tokens: number; comp_tokens: number }[]
-
-  const avg = recent.length
-    ? recent.reduce((s, r) => s + (r.prompt_tokens ?? 0) + (r.comp_tokens ?? 0), 0) / recent.length
-    : BOOTSTRAP_AVG
-
-  return { used, avg: Math.max(avg, 1), count: rows.length }
+/** 今リセット周期の合計トークン・リクエスト数と、kind 別の直近平均トークン。 */
+async function usage(userId: string, provider: string, kind: QuotaKind, startMs: number) {
+  const photoTag = tagOf(provider, 'photo')
+  const [todayRows, recentRows] = await Promise.all([
+    sql`
+      SELECT prompt_tokens, comp_tokens
+      FROM llm_usage
+      WHERE user_id = ${userId} AND provider IN (${provider}, ${photoTag})
+        AND used_at >= to_timestamp(${startMs / 1000}::float8)
+    `,
+    sql`
+      SELECT prompt_tokens, comp_tokens
+      FROM llm_usage
+      WHERE user_id = ${userId} AND provider = ${tagOf(provider, kind)}
+      ORDER BY used_at DESC
+      LIMIT 5
+    `,
+  ])
+  const today = todayRows as Row[]
+  const recent = recentRows as Row[]
+  const bootstrap = kind === 'photo' ? BOOTSTRAP_PHOTO : BOOTSTRAP_ADVICE
+  const avg = recent.length ? total(recent) / recent.length : bootstrap
+  return { used: total(today), count: today.length, avg: Math.max(avg, 1) }
 }
 
 /**
- * 本日あと約N回 ≒ min(残りRPD, 本日の残りトークン ÷ 1質問の平均トークン)  (§143)
- * remainingRpd comes from the most recent Groq response header (persisted by the
- * caller); if unknown, only the token budget bounds the estimate.
+ * 本日あと約N回 ≒ min(残りRPD, 本日の残りトークン ÷ 1回の平均トークン)
+ * remainingRpd は直近の応答ヘッダー (Gemini は返さない) か、GEMINI_RPD_LIMIT − 本日の回数。
+ * どちらも分からなければトークン予算だけで見積もる。kind は換算に使う 1 回あたり平均の用途。
  */
-export async function estimateQuota(userId: string, remainingRpd: number | null = null, provider = 'groq'): Promise<QuotaEstimate> {
-  const { used, avg } = await todayUsage(userId, provider)
+export async function estimateQuota(
+  userId: string, remainingRpd: number | null = null, provider = 'groq', kind: QuotaKind = 'advice',
+): Promise<QuotaEstimate> {
+  const { startMs, resetMs } = await resetWindow()
+  const { used, count, avg } = await usage(userId, provider, kind, startMs)
   const remainingTokens = Math.max(0, TPD_LIMIT - used)
   const byTokens = Math.floor(remainingTokens / avg)
-  const remaining = remainingRpd != null ? Math.min(remainingRpd, byTokens) : byTokens
+  const rpd = RPD_LIMIT != null ? Math.max(0, RPD_LIMIT - count) : remainingRpd
+  const remaining = rpd != null ? Math.min(rpd, byTokens) : byTokens
 
   return {
     remaining:      Math.max(0, remaining),
     exhausted:      remaining <= 0,
     tokensUsed:     used,
+    limitTokens:    TPD_LIMIT,
     avgPerQuestion: Math.round(avg),
-    remainingRpd,
+    remainingRpd:   rpd,
+    resetAt:        resetMs,
   }
 }
 
-/** Record one LLM call's token usage. */
-export async function recordUsage(userId: string, promptTokens: number, compTokens: number, provider = 'groq'): Promise<void> {
+/** Record one LLM call's token usage. kind='photo' は provider 列に ':photo' を付けて区別する。 */
+export async function recordUsage(
+  userId: string, promptTokens: number, compTokens: number, provider = 'groq', kind: QuotaKind = 'advice',
+): Promise<void> {
   await sql`
     INSERT INTO llm_usage (user_id, provider, prompt_tokens, comp_tokens)
-    VALUES (${userId}, ${provider}, ${promptTokens}, ${compTokens})
+    VALUES (${userId}, ${tagOf(provider, kind)}, ${promptTokens}, ${compTokens})
   `
 }
 

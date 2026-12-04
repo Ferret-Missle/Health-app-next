@@ -7,6 +7,7 @@ import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs'
 import { DatePicker } from '@mui/x-date-pickers/DatePicker'
 import type { TabProps } from '@/lib/types'
 import type { QuotaInfo } from '@/lib/useAdvice'
+import { formatReset } from '@/lib/quotaFormat'
 import { authFetch } from '@/lib/authFetch'
 import { getByokKey, setByokKey } from '@/lib/byok'
 import { useLinkStatus } from '@/lib/useLinkStatus'
@@ -282,8 +283,8 @@ export default function SettingsTab({ s, set, c, daysLeft, curW, latestRawWeight
             <span style={{ fontFeatureSettings: '"tnum"' }}>
               {quota
                 ? quota.exhausted
-                  ? '本日のクォータを使い切りました ・ 深夜にリセット'
-                  : `本日あと約 ${quota.remaining} 回 ・ 深夜にリセット`
+                  ? `本日のクォータを使い切りました ・ ${formatReset(quota.resetAt)}`
+                  : `本日あと約 ${quota.remaining} 回 ・ ${formatReset(quota.resetAt)}`
                 : 'クォータを確認中…'}
             </span>
           </div>
