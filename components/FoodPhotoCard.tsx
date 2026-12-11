@@ -152,17 +152,22 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
   async function onBarcode(code: string) {
     setError(null); setNotice(null); setThumb(null); setPhase('analyzing')
     try {
-      const res = await authFetch(`/api/food/barcode?${new URLSearchParams({ code })}`)
+      const res = await authFetch('/api/food/barcode', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, provider: llm, apiKey: llm === 'byok' ? getByokKey() : undefined }),
+      })
       const d = await res.json().catch(() => null) as {
-        ok: boolean; found?: boolean; message?: string; source?: 'fatsecret' | 'openfoodfacts'; item?: ItemData
+        ok: boolean; found?: boolean; message?: string; source?: 'fatsecret' | 'openfoodfacts' | 'yahoo'
+        item?: ItemData; aiUsed?: boolean; aiNote?: string | null; quota?: QuotaInfo | null; yahooConfigured?: boolean
       } | null
       if (!d) throw new Error(`サーバーから想定外の応答がありました (${res.status})`)
+      if (d.quota) setQuota(d.quota)
       if (!res.ok || !d.ok) throw new Error(d.message || `エラー (${res.status})`)
       if (d.found && d.item) {
         setRows([toRow(d.item, 0)])
         setNotice(d.source === 'fatsecret'
           ? `バーコード ${code} → FatSecret の商品が見つかりました。`
-          : `バーコード ${code} → 商品情報から「${d.item.name}」を特定し、FatSecret の食品を検索しました。違う場合は候補・検索語を直してください。`)
+          : `バーコード ${code} → 商品情報から「${d.item.name}」を特定し、FatSecret の食品を検索しました。${d.aiUsed ? 'AIで検索語と量・カロリーを推定しています (目安)。' : (d.aiNote ?? '')}違う場合は候補・検索語を直してください。`)
       } else {
         setRows([{ key: 0, include: false, name: '', query: '', grams: '', kcal: null, candidates: [], foodId: '', preview: null, previewing: false, searching: false, error: null }])
         setNotice(`バーコード ${code}: ${d.message ?? '商品が見つかりませんでした。'} 検索語に商品名 (英語だと見つかりやすい) を入れて「再検索」してください。`)
