@@ -6,7 +6,9 @@ import { authFetch } from '@/lib/authFetch'
 import { getByokKey } from '@/lib/byok'
 import type { QuotaInfo } from '@/lib/useAdvice'
 import { formatReset } from '@/lib/quotaFormat'
+import BarcodeScanner from './BarcodeScanner'
 
+// バーコード (JAN/EAN) → 商品を特定 (AI は使わない) → 同じ確認画面へ。
 // 写真 → AI が品目/量を推定 → FatSecret の食品候補を確認 → 1タップで food diary に登録。
 // 誤認識がそのまま日記に入らないよう、登録前に必ず確認画面を挟む。
 
@@ -32,7 +34,7 @@ interface Row {
 }
 interface RegResult { ok: boolean; name: string; kcal?: number; actualKcal?: number | null; error?: string }
 
-type Phase = 'idle' | 'analyzing' | 'review' | 'registering' | 'done'
+type Phase = 'idle' | 'scanning' | 'analyzing' | 'review' | 'registering' | 'done'
 
 /** 長辺 1024px の JPEG に縮小 (通信量・Vercel の 4.5MB 制限・AI のトークン対策)。 */
 async function downscale(file: File): Promise<string> {
@@ -43,6 +45,18 @@ async function downscale(file: File): Promise<string> {
   cv.getContext('2d')!.drawImage(bmp, 0, 0, cv.width, cv.height)
   bmp.close()
   return cv.toDataURL('image/jpeg', 0.82)
+}
+
+interface ItemData { name: string; query: string; grams: number | null; kcal: number | null; candidates: Candidate[]; preview: Preview | null; searchError: string | null }
+
+/** サーバーが返した品目 (写真・バーコード共通) を確認画面の行にする。 */
+function toRow(it: ItemData, key: number): Row {
+  return {
+    key, include: it.candidates.length > 0, name: it.name, query: it.query,
+    grams: it.grams ? String(it.grams) : '', kcal: it.kcal,
+    candidates: it.candidates, foodId: it.candidates[0]?.foodId ?? '',
+    preview: it.preview, previewing: false, searching: false, error: it.searchError,
+  }
 }
 
 /** 今日 (JST) の 'YYYY-MM-DD'。 */
@@ -71,6 +85,7 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
   const galleryRef = useRef<HTMLInputElement>(null)   // capture なし: アルバム/ファイル選択
   const [phase, setPhase]   = useState<Phase>('idle')
   const [error, setError]   = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)   // バーコード検索の結果メッセージ
   const [thumb, setThumb]   = useState<string | null>(null)
   const [meal, setMeal]     = useState<Meal>('lunch')
   const [date, setDate]     = useState<string>(todayJst())   // 登録先の日付 (JST)
@@ -101,7 +116,7 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
   const blocked     = byokMissing || exhausted
   const patch = (key: number, p: Partial<Row>) => setRows(rs => rs.map(r => r.key === key ? { ...r, ...p } : r))
 
-  const reset = () => { setDate(todayJst()); setPhase('idle'); setError(null); setThumb(null); setRows([]); setResults([]) }
+  const reset = () => { setDate(todayJst()); setPhase('idle'); setError(null); setNotice(null); setThumb(null); setRows([]); setResults([]) }
 
   async function onFile(file: File | undefined) {
     if (!file) return
@@ -122,12 +137,7 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
       if (!res.ok || !d.ok) throw new Error(d.message || `エラー (${res.status})`)
       if (!d.items || d.items.length === 0) throw new Error('食べ物が見つかりませんでした。別の写真でお試しください。')
       setMeal(d.meal ?? guessMeal())
-      setRows(d.items.map((it, i) => ({
-        key: i, include: it.candidates.length > 0, name: it.name, query: it.query,
-        grams: it.grams ? String(it.grams) : '', kcal: it.kcal,
-        candidates: it.candidates, foodId: it.candidates[0]?.foodId ?? '',
-        preview: it.preview, previewing: false, searching: false, error: it.searchError,
-      })))
+      setRows(d.items.map((it, i) => toRow(it, i)))
       setPhase('review')
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -135,6 +145,33 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
     } finally {
       if (cameraRef.current)  cameraRef.current.value = ''
       if (galleryRef.current) galleryRef.current.value = ''
+    }
+  }
+
+  /** バーコードから商品を特定し、確認画面に出す。見つからなければ名前の手入力検索用の空の行を出す。 */
+  async function onBarcode(code: string) {
+    setError(null); setNotice(null); setThumb(null); setPhase('analyzing')
+    try {
+      const res = await authFetch(`/api/food/barcode?${new URLSearchParams({ code })}`)
+      const d = await res.json().catch(() => null) as {
+        ok: boolean; found?: boolean; message?: string; source?: 'fatsecret' | 'openfoodfacts'; item?: ItemData
+      } | null
+      if (!d) throw new Error(`サーバーから想定外の応答がありました (${res.status})`)
+      if (!res.ok || !d.ok) throw new Error(d.message || `エラー (${res.status})`)
+      if (d.found && d.item) {
+        setRows([toRow(d.item, 0)])
+        setNotice(d.source === 'fatsecret'
+          ? `バーコード ${code} → FatSecret の商品が見つかりました。`
+          : `バーコード ${code} → 商品情報から「${d.item.name}」を特定し、FatSecret の食品を検索しました。違う場合は候補・検索語を直してください。`)
+      } else {
+        setRows([{ key: 0, include: false, name: '', query: '', grams: '', kcal: null, candidates: [], foodId: '', preview: null, previewing: false, searching: false, error: null }])
+        setNotice(`バーコード ${code}: ${d.message ?? '商品が見つかりませんでした。'} 検索語に商品名 (英語だと見つかりやすい) を入れて「再検索」してください。`)
+      }
+      setMeal(guessMeal())
+      setPhase('review')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      setPhase('idle')
     }
   }
 
@@ -161,6 +198,8 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
       if (!d.ok) throw new Error(d.message || '検索に失敗しました')
       const cs = d.candidates ?? []
       patch(r.key, {
+        // バーコードが未登録で名前が空の行は、見つかった候補の名前を日記の名前にする。
+        ...(r.name.trim() ? {} : { name: cs[0]?.name ?? r.query }),
         candidates: cs, foodId: cs[0]?.foodId ?? '', preview: d.preview ?? null,
         include: cs.length > 0, searching: false, error: cs.length ? null : '候補が見つかりません',
       })
@@ -243,7 +282,7 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
     <div style={card}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span className="ms" style={{ fontSize: 22, color: c.primary }}>photo_camera</span>
-        <span style={{ fontSize: 15, fontWeight: 600, color: c.onSurf }}>写真で食事を登録</span>
+        <span style={{ fontSize: 15, fontWeight: 600, color: c.onSurf }}>写真・バーコードで食事を登録</span>
       </div>
 
       <input ref={cameraRef} type="file" accept="image/*" capture="environment" hidden
@@ -266,13 +305,21 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
             </button>
           </div>
           {byokMissing && <div style={{ fontSize: 11.5, color: c.offTrack }}>設定でBYOKのAPIキーを入力してください</div>}
+          {/* バーコードは AI を使わないので、無料枠を使い切っていても使える */}
+          <button type="button" style={btn(false)} onClick={() => { setError(null); setPhase('scanning') }}>
+            <span className="ms" style={{ fontSize: 20 }}>barcode_scanner</span>バーコードで探す（コンビニ商品など）
+          </button>
         </>
+      )}
+
+      {phase === 'scanning' && (
+        <BarcodeScanner c={c} onCode={code => void onBarcode(code)} onCancel={() => setPhase('idle')} />
       )}
 
       {phase === 'analyzing' && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, color: c.onSurfVar }}>
           <span className="ms" style={{ fontSize: 20, animation: 'spin 1s linear infinite' }}>progress_activity</span>
-          写真を解析して食品を検索しています…
+          食品を検索しています…
         </div>
       )}
 
@@ -295,6 +342,7 @@ export default function FoodPhotoCard({ c, llm, onRegistered }: {
             </div>
           </div>
 
+          {notice && <div style={{ fontSize: 12, lineHeight: '18px', color: c.onSurfVar }}>{notice}</div>}
           {rows.map(r => {
             const sel = r.candidates.find(cd => cd.foodId === r.foodId)
             const nudge = (d: number) => {
