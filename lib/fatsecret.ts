@@ -219,6 +219,62 @@ export async function getServings(userId: string, foodId: string): Promise<Servi
   return Array.isArray(sv) ? sv : [sv]
 }
 
+interface FoodDetail {
+  food_id?: string; food_name?: string; food_type?: string; brand_name?: string
+  servings?: { serving?: Serving | Serving[] }
+}
+
+/** food.get.v2 で食品の名前・ブランド・分量一覧を取得する (バーコードで見つけた食品を候補にするため)。 */
+async function getFoodCandidate(userId: string, foodId: string): Promise<FoodCandidate | null> {
+  const { token, secret } = await getFatSecretToken(userId)
+  const data = await callFatSecret('food.get.v2', { food_id: foodId }, token, secret) as { food?: FoodDetail; error?: { message: string } }
+  const f = data.food
+  if (!f?.food_name) return null
+  const sv = f.servings?.serving
+  const list = !sv ? [] : Array.isArray(sv) ? sv : [sv]
+  // 候補の説明文 ("Per 100g - Calories: …") は、100g の serving があればそれ、なければ先頭の serving から作る。
+  const s = list.find(x => /^\s*100\s*g\s*$/i.test(x.measurement_description ?? '')) ?? list[0]
+  const description = s
+    ? `Per ${s.measurement_description ?? s.serving_description ?? '1 serving'} - Calories: ${Math.round(num(s.calories))}kcal | Fat: ${num(s.fat)}g | Carbs: ${num(s.carbohydrate)}g | Protein: ${num(s.protein)}g`
+    : ''
+  return {
+    foodId:      f.food_id ?? foodId,
+    name:        f.food_name,
+    brand:       f.brand_name ?? null,
+    foodType:    f.food_type ?? (f.brand_name ? 'Brand' : null),
+    description,
+  }
+}
+
+export type BarcodeLookup =
+  | { status: 'hit'; candidate: FoodCandidate }
+  | { status: 'miss' }          // 検索できたが未登録
+  | { status: 'unavailable' }   // Premier 未契約などで API 自体が使えない (OFF へフォールバックする)
+
+/**
+ * FatSecret のバーコード検索 (food.find_id_for_barcode)。Premier 限定で、無料プランでは
+ * エラーになるため、失敗は例外にせず 'unavailable' として返す。barcode は GTIN-13 (13 桁)。
+ */
+export async function findFoodByBarcode(userId: string, gtin13: string): Promise<BarcodeLookup> {
+  try {
+    const { token, secret } = await getFatSecretToken(userId)
+    const data = await callFatSecret('food.find_id_for_barcode', { barcode: gtin13 }, token, secret) as {
+      food_id?: { value?: string } | string
+      error?: { code: number; message: string }
+    }
+    if (data.error) return data.error.code === 211 ? { status: 'miss' } : { status: 'unavailable' }
+    const id = typeof data.food_id === 'object' ? data.food_id?.value : data.food_id
+    // 見つからないときは food_id "0" が返ることがある。
+    if (!id || id === '0') return { status: 'miss' }
+    const candidate = await getFoodCandidate(userId, id)
+    return candidate ? { status: 'hit', candidate } : { status: 'miss' }
+  } catch (e) {
+    // 未連携の場合は呼び出し側で扱えるよう再送出し、それ以外 (権限不足など) は利用不可扱いにする。
+    if (e instanceof Error && e.message === 'FatSecret not connected') throw e
+    return { status: 'unavailable' }
+  }
+}
+
 /** 登録した場合にどう記録されるか (serving・倍数・kcal) を、登録せずに計算する。 */
 export async function previewFood(userId: string, foodId: string, grams: number | null): Promise<ChosenServing | null> {
   return chooseServing(await getServings(userId, foodId), grams)
