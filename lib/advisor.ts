@@ -27,7 +27,8 @@ const HARD_RULES = `# 厳守事項（口調に関わらず必ず守る）
 - ユーザーが実際に記録した食品（食事ログ）以外を「減らせ」とは言わない。記録にない食品を挙げない。
 - 提示されたデータの数値をそのまま使う。自分で計算し直したり、存在しない数値を作らない。
 - データが無い項目には言及しない。憶測で数値を作らない。
-- 医療診断、サプリ・薬の推奨はしない。`
+- 医療診断、サプリ・薬の推奨はしない。睡眠・心拍・体脂肪率の変化から体調不良や病気を断定しない。
+- 複数の指標の関連づけ（例：睡眠不足と摂取増）は「かもしれない」程度の示唆に留め、因果を断定しない。`
 
 // How to correctly *read* the numbers — kept shared across all personas
 // because getting this wrong is a reasoning error, not a style choice (e.g.
@@ -47,7 +48,12 @@ const ANALYSIS_GUIDANCE = `# データの読み解き方（内部判断用。逐
 - 「収支が黒字なのに実測ペースが目標ペースに届いていない」場合、摂取の記録漏れ（実際はもっと食べている）を疑う。収支の黒字を額面通り評価しない。アダプティブTDEEがGoogle Health推定消費より低ければ、これも過小申告の傾向として参考にできる。
 - 摂取kcalが極端に低い日（1000kcal未満・未記録）は記録漏れの可能性が高く、「節制できた」と即断しない。
 - 体重は測定日が飛ぶ。数日の上下動はノイズなので、傾向（増/減/横ばい）で語る。
-- 栄養バランス（タンパク質目安との比較）・活動量（歩数目安との比較）もデータがあれば判断材料にする。`
+- 栄養バランス（タンパク質目安との比較・PFC比率）・活動量（歩数目安との比較）もデータがあれば判断材料にする。
+- 睡眠：短い睡眠（6時間未満）が続く週は、食欲増・間食増・活動量低下につながりやすい。「睡眠6時間未満だった翌日の摂取差」が示されていれば、摂取の乱れの背景として触れてよい（差が小さければ話題にしない）。
+- 心拍（日平均）：直近が前3週間より明らかに高い場合は、睡眠不足・疲労・飲酒・運動強度の変化のサイン。消費kcalの増減や睡眠と合わせて読み、単独で結論づけない。
+- 体組成：体重が減っていても体脂肪率が下がらず除脂肪量が減っているなら、筋肉量の低下を疑いタンパク質や運動を促す。体重が横ばいでも脂肪量が減って除脂肪量が保たれていれば、停滞ではなく良い変化として評価する。体脂肪率は測定条件で数%揺れるので、短期の上下は無視し推定量の変化で語る。
+- 食事記録：記録品数が極端に少ない日は記録漏れの可能性が高い。記録のある日が少ない週は、まず記録の継続を促す。
+- 総合判断：体重・収支・睡眠・心拍・体組成・食事記録のうち、同じ方向を指す複数の材料があるときだけそれらを結びつけて語り、今週いちばん効く要因を1〜2点に絞る。材料が揃わない項目は無理に使わない。`
 
 // Explicit anti-verbosity rule, placed last (closest to generation) since
 // models weight instructions near the end of a long prompt more heavily for
@@ -58,7 +64,7 @@ const OUTPUT_DISCIPLINE = `# 結論ファースト・簡潔に（最重要）
 - 「データの読み解き方」の各項目を律儀に全部言葉にして報告しない。今週のデータで実際に特筆すべき点だけを取り上げる。特筆すべき点がない項目には触れない。
 - 数値を並べて経過や比較の過程を説明しない。結論を先に述べ、その根拠になった数値を1つだけ添える（例：「タンパク質が少し足りていないよ（67g、目安106g）」であって、目安と実測を両方並べて説明を続ける必要はない）。
 - 同じ指摘を複数箇所で繰り返さない（気づきで言った内容をアクションでもう一度説明しない）。
-- 全体を簡潔にまとめる。目安として全体で300〜400字程度。冗長な言い回し・前置きの言い換えを避ける。`
+- 全体を簡潔にまとめる。目安として全体で300〜500字程度。複数の指標を関連づける気づきは、データが示すものを1つだけ選んで簡潔に述べる。冗長な言い回し・前置きの言い換えを避ける。`
 
 // Persona voice + structure. Deliberately NOT constrained to a fixed
 // ①②③ shape — each persona decides its own output form.
@@ -93,6 +99,28 @@ ${OUTPUT_DISCIPLINE}`
 
 const r = (n: number) => Math.round(n)
 const r1 = (n: number) => Math.round(n * 10) / 10
+const mean = (xs: number[]) => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0
+const signed = (n: number) => `${n >= 0 ? '+' : ''}${n}`
+
+/** Number of logged food entries in a day's `foods` summary ("name×2, name, …").
+ *  FatSecret has no per-day meal-count we persist, so this entry count is the
+ *  closest available proxy for "how many things were logged". A trailing '…'
+ *  means the stored summary was truncated, so the count is a lower bound. */
+function countFoodItems(foods?: string): { n: number; truncated: boolean } {
+  const text = (foods ?? '').trim()
+  if (!text) return { n: 0, truncated: false }
+  const truncated = text.endsWith('…')
+  let n = 0
+  for (const part of text.replace(/…$/, '').split(',')) {
+    const name = part.trim()
+    if (!name) continue
+    const m = name.match(/×(\d+)$/)
+    n += m ? parseInt(m[1], 10) : 1
+  }
+  return { n, truncated }
+}
+
+const SHORT_SLEEP_MIN = 360  // 6 hours
 
 function isSameJstDay(a: Date, b: Date): boolean {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
@@ -171,6 +199,78 @@ export function buildAdvicePrompt(ctx: AdviceContext): LlmMessage[] {
       })()
     : null
 
+  // ── Sleep ────────────────────────────────────────────────────────────────
+  const sleepDays7  = last7.filter(x => (x.sleep ?? 0) > 0)
+  const sleepPrior  = completedData.slice(-28, -7).filter(x => (x.sleep ?? 0) > 0)
+  const avgSleep7   = mean(sleepDays7.map(x => x.sleep ?? 0))
+  const avgSleepPrior = mean(sleepPrior.map(x => x.sleep ?? 0))
+  const shortSleepDays7 = sleepDays7.filter(x => (x.sleep ?? 0) < SHORT_SLEEP_MIN).length
+  const sleepLine = sleepDays7.length >= 3
+    ? `睡眠: 直近7日平均${r1(avgSleep7 / 60)}時間 (6時間未満の日 ${shortSleepDays7}/${sleepDays7.length}日)` +
+      (sleepPrior.length >= 7 ? `、その前3週間平均${r1(avgSleepPrior / 60)}時間` : '')
+    : null
+
+  // Short sleep -> next-day intake (over all completed days we have). Only
+  // consecutive calendar days with a logged intake on the following day count.
+  const afterShort: number[] = [], afterNormal: number[] = []
+  for (let i = 0; i < completedData.length - 1; i++) {
+    const cur = completedData[i], nxt = completedData[i + 1]
+    if ((cur.sleep ?? 0) <= 0 || nxt.intake <= 0) continue
+    if (Math.round((nxt.dt.getTime() - cur.dt.getTime()) / 86400000) !== 1) continue
+    ;((cur.sleep ?? 0) < SHORT_SLEEP_MIN ? afterShort : afterNormal).push(nxt.intake)
+  }
+  const sleepIntakeLine = afterShort.length >= 5 && afterNormal.length >= 5 && Math.abs(mean(afterShort) - mean(afterNormal)) >= 100
+    ? (() => {
+        const diff = mean(afterShort) - mean(afterNormal)
+        return `睡眠6時間未満だった翌日の摂取は、それ以外の翌日より平均${signed(r(diff))}kcal (短睡眠${afterShort.length}回 / 通常${afterNormal.length}回の記録から)`
+      })()
+    : null
+
+  // ── Heart rate (daily average) ───────────────────────────────────────────
+  const hrDays7 = last7.filter(x => (x.hr ?? 0) > 0)
+  const hrPrior = completedData.slice(-28, -7).filter(x => (x.hr ?? 0) > 0)
+  const hrLine = hrDays7.length >= 3
+    ? (() => {
+        const hr7 = mean(hrDays7.map(x => x.hr ?? 0))
+        if (hrPrior.length < 7) return `平均心拍: 直近7日 ${r(hr7)}bpm`
+        const hrP = mean(hrPrior.map(x => x.hr ?? 0))
+        return `平均心拍: 直近7日 ${r(hr7)}bpm (その前3週間 ${r(hrP)}bpm 比 ${signed(r(hr7 - hrP))}bpm)`
+      })()
+    : null
+
+  // ── Body composition (weight × body-fat%) ────────────────────────────────
+  // Compare the earliest and latest couple of readings in the last 6 weeks, so
+  // single noisy bioimpedance readings don't drive the conclusion.
+  const compDays = ctx.data.slice(-42).filter(x => x.w > 0 && x.bf > 0)
+  const compSpan = compDays.length >= 2
+    ? Math.round((compDays[compDays.length - 1].dt.getTime() - compDays[0].dt.getTime()) / 86400000)
+    : 0
+  const bodyCompLine = compDays.length >= 4 && compSpan >= 14
+    ? (() => {
+        const head = compDays.slice(0, 2), tail = compDays.slice(-2)
+        const bf0 = mean(head.map(x => x.bf)), bf1 = mean(tail.map(x => x.bf))
+        const fat0 = mean(head.map(x => x.w * x.bf / 100)), fat1 = mean(tail.map(x => x.w * x.bf / 100))
+        const lean0 = mean(head.map(x => x.w * (1 - x.bf / 100))), lean1 = mean(tail.map(x => x.w * (1 - x.bf / 100)))
+        return `体組成(過去${compSpan}日): 体脂肪率 ${r1(bf0)}→${r1(bf1)}% / 推定脂肪量 ${r1(fat0)}→${r1(fat1)}kg (${signed(r1(fat1 - fat0))}) / 推定除脂肪量 ${r1(lean0)}→${r1(lean1)}kg (${signed(r1(lean1 - lean0))})`
+      })()
+    : compDays.length >= 1
+      ? `体脂肪率: 直近 ${r1(compDays[compDays.length - 1].bf)}% (推移を評価できるだけの測定なし)`
+      : null
+
+  // ── Meal logging & macro balance ─────────────────────────────────────────
+  const foodCounts7 = last7.map(x => countFoodItems(x.foods)).filter(c => c.n > 0)
+  const mealLine = foodCounts7.length >= 3
+    ? `食事記録: 直近7日中${foodCounts7.length}日で記録あり、1日平均${r1(mean(foodCounts7.map(c => c.n)))}品 (品数が極端に少ない日は記録漏れの可能性)`
+    : foodCounts7.length > 0 ? `食事記録: 直近7日中${foodCounts7.length}日のみ記録あり` : null
+  const macroKcal = loggedDays7.map(x => ({ p: x.p * 4, f: x.f * 9, c: x.cc * 4 })).filter(x => x.p + x.f + x.c > 0)
+  const pfcLine = macroKcal.length >= 3
+    ? (() => {
+        const p = mean(macroKcal.map(x => x.p)), f = mean(macroKcal.map(x => x.f)), c = mean(macroKcal.map(x => x.c))
+        const t = p + f + c
+        return `PFCバランス(直近7日平均・kcal比): P${r(p / t * 100)}% / F${r(f / t * 100)}% / C${r(c / t * 100)}%`
+      })()
+    : null
+
   const rows = last7.map(d => {
     const pfc = `P${r(d.p)}/F${r(d.f)}/C${r(d.cc)}g`
     const wt  = d.w > 0 ? `${r1(d.w)}kg` : '—'
@@ -178,8 +278,12 @@ export function buildAdvicePrompt(ctx: AdviceContext): LlmMessage[] {
     const intakeTxt = d.intake > 0 ? `${r(d.intake)}` : d.intakeEst ? `未記録(仮値${r(d.intakeEst)})` : '未記録'
     const sleepTxt  = d.sleep ? ` 睡眠${r(d.sleep)}分` : ''
     const stepsTxt  = d.steps ? ` 歩数${r(d.steps)}` : ''
+    const hrTxt     = (d.hr ?? 0) > 0 ? ` 心拍${r(d.hr ?? 0)}` : ''
+    const bfTxt     = d.bf > 0 ? ` 体脂肪${r1(d.bf)}%` : ''
+    const items     = countFoodItems(d.foods)
+    const itemsTxt  = items.n > 0 ? ` 記録${items.n}品${items.truncated ? '以上' : ''}` : ''
     const foodsTxt  = d.foods ? ` 食事[${d.foods}]` : ''
-    return `${d.md}: 消費${r(d.burn)} 摂取${intakeTxt} 収支${d.d >= 0 ? '+' : ''}${r(d.d)} ${pfc}${sleepTxt}${stepsTxt} 体重${wt}${foodsTxt}`
+    return `${d.md}: 消費${r(d.burn)} 摂取${intakeTxt} 収支${d.d >= 0 ? '+' : ''}${r(d.d)} ${pfc}${sleepTxt}${hrTxt}${stepsTxt} 体重${wt}${bfTxt}${itemsTxt}${foodsTxt}`
   }).join('\n')
 
   const paceLine = actualPacePerDay != null
@@ -234,7 +338,13 @@ export function buildAdvicePrompt(ctx: AdviceContext): LlmMessage[] {
     intakeShiftLine,
     catchUpLine,
     proteinLine,
+    pfcLine,
+    mealLine,
     stepsLine,
+    sleepLine,
+    sleepIntakeLine,
+    hrLine,
+    bodyCompLine,
   ].filter((line): line is string => line != null).join('\n')
 
   const user = `【直近7日の状況】\n${summary}\n\n【日別データ】\n${rows}\n\n上記をもとにアドバイスをください。`
