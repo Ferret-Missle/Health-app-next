@@ -30,6 +30,7 @@ export interface DayData {
   cumRaw: number; // cumulative balance using burnRaw (100%), for comparison only
   steps?: number;  // optional: only populated from DB rows (not seed mock)
   sleep?: number;  // optional: sleep minutes, from DB rows
+  hr?: number;     // optional: daily average heart rate (bpm), from DB rows (0 = no data)
   foods?: string;  // optional: that day's logged food names, from DB rows
 }
 
@@ -154,6 +155,7 @@ export function rowsToDayData(rows: DailyRow[], factor: number = GOOGLE_BURN_FAC
       cumRaw,
       steps: num(r.steps),
       sleep: num(r.sleep_min),
+      hr: num(r.heart_rate_avg),
       foods: r.foods ?? undefined,
     };
   });
